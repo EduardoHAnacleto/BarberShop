@@ -221,6 +221,11 @@ app.UseForwardedHeaders(new ForwardedHeadersOptions
 app.UseHttpsRedirection();
 app.UseRouting();
 app.UseExceptionHandler();
+// Scrape endpoint. It exposes request volumes, latencies and business counters
+// and has no authentication of its own, so it must not be reachable from the
+// public internet. nginx already restricts /metrics to loopback and private
+// ranges; this comment records that the restriction is load-bearing, not
+// cosmetic, so removing it there silently makes the data public.
 app.MapPrometheusScrapingEndpoint();
 app.UseCors("FrontendPolicy");
 app.UseStaticFiles();

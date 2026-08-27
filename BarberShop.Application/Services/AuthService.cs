@@ -136,10 +136,10 @@ public class AuthService : IAuthService
         _uow.Users.Update(user);
         await _uow.SaveAsync();
 
-        // Tokens are long-lived and revoked via SecurityStamp rotation on
-        // logout / credential change. RememberMe only affects how long the
-        // frontend persists the cookie.
-        var token = _token.GenerateToken(user);
+        // RememberMe now governs the token's own lifetime as well as how long
+        // the frontend persists the cookie. Revocation still runs through
+        // SecurityStamp rotation on logout / credential change.
+        var token = _token.GenerateToken(user, dto.RememberMe);
 
         _loginSuccess.Add(1, new TagList { { "user.role", user.UserRole.ToString() } });
         span?.SetTag("user.id", user.Id);
@@ -282,7 +282,7 @@ public class AuthService : IAuthService
             }
         }
 
-        var token = _token.GenerateToken(user);
+        var token = _token.GenerateToken(user, dto.RememberMe);
 
         _googleLogins.Add(1);
         span?.SetTag("user.id", user.Id);
@@ -360,6 +360,9 @@ public class AuthService : IAuthService
             await _uow.Users.AddAsync(user);
             await _uow.SaveAsync();
 
+            // Registration has no "remember me" choice, so the session starts
+            // with the short default lifetime; signing in afterwards is where
+            // the user opts into a persistent one.
             var token = _token.GenerateToken(user);
 
             _loginSuccess.Add(1, new TagList { { "user.role", user.UserRole.ToString() } });
