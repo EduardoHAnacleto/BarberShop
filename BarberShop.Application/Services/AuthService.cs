@@ -56,6 +56,7 @@ public class AuthService : IAuthService
     private readonly IConfiguration _config;
     private readonly ISecurityStampService _stamps;
     private readonly IEmailService _email;
+    private readonly IRedisService _redis;
 
     public AuthService(
         IUnitOfWork uow,
@@ -63,7 +64,8 @@ public class AuthService : IAuthService
         ILogger<AuthService> logger,
         IConfiguration config,
         ISecurityStampService stamps,
-        IEmailService email)
+        IEmailService email,
+        IRedisService redis)
     {
         _uow = uow;
         _token = token;
@@ -71,6 +73,7 @@ public class AuthService : IAuthService
         _config = config;
         _stamps = stamps;
         _email = email;
+        _redis = redis;
     }
 
     // =========================
@@ -123,6 +126,16 @@ public class AuthService : IAuthService
             _uow.Users.Update(user);
             await _uow.SaveAsync();
 
+            // UsersService caches "users:all", and only its own create/update/
+            // delete invalidate it. Lockout state is written here, so the admin
+            // users table kept serving a cached row with lockoutEnd null for an
+            // account the login endpoint was already refusing as locked — and
+            // the "Remove lockout" button, which keys off that field, could
+            // never appear. Only invalidate on the transition, not on every
+            // failed password.
+            if (user.FailedLoginAttempts >= 5)
+                await _redis.InvalidateByPrefixAsync("users");
+
             _loginFailed.Add(1, new TagList { { "reason", "wrong_password" } });
             _logger.LogWarning(
                 "Login failed — wrong password for {Email} (attempt {Attempts})",
@@ -131,10 +144,18 @@ public class AuthService : IAuthService
             return Result<AuthResponseDTO>.Fail("Invalid credentials");
         }
 
+        // Same reasoning in reverse: a successful login clears the lockout, and
+        // the cached list would otherwise keep showing the account as locked.
+        // Guarded so a routine sign-in does not evict the list every time.
+        var hadLockState = user.FailedLoginAttempts > 0 || user.LockoutEnd.HasValue;
+
         user.FailedLoginAttempts = 0;
         user.LockoutEnd = null;
         _uow.Users.Update(user);
         await _uow.SaveAsync();
+
+        if (hadLockState)
+            await _redis.InvalidateByPrefixAsync("users");
 
         // RememberMe now governs the token's own lifetime as well as how long
         // the frontend persists the cookie. Revocation still runs through

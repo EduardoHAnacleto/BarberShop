@@ -19,6 +19,7 @@ public class AuthServiceTests
     private readonly Mock<IUserRepository> _userRepo;
     private readonly Mock<ICustomerRepository> _customerRepo;
     private readonly Mock<ISecurityStampService> _stamps;
+    private readonly Mock<IRedisService> _redis;
     private readonly Mock<IEmailService> _emailService;
     private readonly TokenService _tokenService;
     private readonly IConfiguration _config;
@@ -41,6 +42,13 @@ public class AuthServiceTests
         _stamps.Setup(s => s.InvalidateCacheAsync(It.IsAny<int>()))
             .Returns(Task.CompletedTask);
 
+        // AuthService invalidates the cached users list when it locks or
+        // unlocks an account, so the list the admin page reads stops
+        // disagreeing with what the login endpoint enforces.
+        _redis = new Mock<IRedisService>();
+        _redis.Setup(r => r.InvalidateByPrefixAsync(It.IsAny<string>()))
+            .Returns(Task.CompletedTask);
+
         _emailService = new Mock<IEmailService>();
         _emailService
             .Setup(e => e.SendAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>()))
@@ -55,7 +63,8 @@ public class AuthServiceTests
             NullLogger<AuthService>.Instance,
             _config,
             _stamps.Object,
-            _emailService.Object);
+            _emailService.Object,
+            _redis.Object);
     }
 
     private static IConfiguration BuildConfig(string? googleClientId = null)
@@ -760,7 +769,8 @@ public class AuthServiceTests
             NullLogger<AuthService>.Instance,
             configWithoutGoogle,
             _stamps.Object,
-            _emailService.Object);
+            _emailService.Object,
+            _redis.Object);
 
         // Act
         var result = await sut.GoogleLoginAsync(new GoogleLoginDTO { IdToken = "any-token" });
@@ -783,7 +793,8 @@ public class AuthServiceTests
             NullLogger<AuthService>.Instance,
             configWithGoogle,
             _stamps.Object,
-            _emailService.Object);
+            _emailService.Object,
+            _redis.Object);
 
         // Act — "bad-token" will cause GoogleJsonWebSignature.ValidateAsync to throw
         var result = await sut.GoogleLoginAsync(new GoogleLoginDTO { IdToken = "bad-token" });
