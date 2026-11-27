@@ -83,6 +83,15 @@ public class AppointmentsServiceTests
         _waitlist.Setup(w => w.NotifyWaitlistForAsync(It.IsAny<int>(), It.IsAny<DateTime>()))
             .ReturnsAsync(0);
 
+        // Booking runs its conflict check and insert inside one serializable
+        // transaction, so the mocked unit of work has to actually execute the
+        // operation it is handed rather than return default — otherwise every
+        // success path silently books nothing.
+        _uow.Setup(u => u.ExecuteInTransactionAsync(
+                It.IsAny<Func<Task<Appointment?>>>(),
+                It.IsAny<System.Data.IsolationLevel>()))
+            .Returns<Func<Task<Appointment?>>, System.Data.IsolationLevel>((op, _) => op());
+
         // Create and reschedule now refuse a time that has already passed in
         // the shop's clock, so these tests need a clock they control.
         //

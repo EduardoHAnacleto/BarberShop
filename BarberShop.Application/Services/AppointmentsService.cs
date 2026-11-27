@@ -206,8 +206,6 @@ public class AppointmentsService : BaseService, IAppointmentsService
             return Result<AppointmentResponseDTO>.Fail(pastError);
         }
 
-        var entity = _mapper.Map<Appointment>(dto);
-
         // The conflict check and the insert run as one serializable unit.
         //
         // They used to be a plain read followed by a write, and the comment
@@ -222,34 +220,51 @@ public class AppointmentsService : BaseService, IAppointmentsService
         // resolves the rarer lock cycle by aborting one side; that victim is
         // the request that lost the race, and it gets the same answer it
         // would have got by arriving second.
-        await _uow.BeginTransactionAsync(IsolationLevel.Serializable);
+        // The conflict check and the insert run as one serializable unit.
+        //
+        // They used to be a plain read followed by a write, and the comment
+        // above claimed that stopped double-booking. It did not: at READ
+        // COMMITTED two simultaneous requests both read the slot as free
+        // before either inserted, and both were accepted — a barber with two
+        // clients booked into the same half hour. Spacing the requests by a
+        // few milliseconds hid it, which is why it survived manual testing.
+        //
+        // Serializable makes the conflict query take a range lock, so the
+        // second request waits and then sees the first booking. SQL Server
+        // breaks the rarer lock cycle by aborting one side; Infrastructure
+        // translates that into ConcurrencyConflictException, and the loser
+        // gets the same answer it would have had by arriving second.
+        Appointment? entity;
         try
         {
-            if (await HasConflictAsync(dto.WorkerId, dto.ServiceId, dto.ScheduledFor))
+            entity = await _uow.ExecuteInTransactionAsync<Appointment?>(async () =>
             {
-                await _uow.RollbackAsync();
-                _logger.LogWarning(
-                    "Appointment creation rejected — slot taken for WorkerId {WorkerId} at {ScheduledFor}",
-                    dto.WorkerId, dto.ScheduledFor);
-                return Result<AppointmentResponseDTO>.Fail("This time slot is no longer available");
-            }
+                if (await HasConflictAsync(dto.WorkerId, dto.ServiceId, dto.ScheduledFor))
+                    return null;
 
-            await _uow.Appointments.AddAsync(entity);
-            await _uow.SaveAsync();
-            await _uow.CommitAsync();
+                // Mapped per attempt: the execution strategy may retry the
+                // whole unit, and an entity left tracked by a rolled-back
+                // attempt must not be reused.
+                var created = _mapper.Map<Appointment>(dto);
+                await _uow.Appointments.AddAsync(created);
+                await _uow.SaveAsync();
+                return created;
+            }, IsolationLevel.Serializable);
         }
         catch (ConcurrencyConflictException)
         {
-            await _uow.RollbackAsync();
             _logger.LogWarning(
                 "Appointment creation lost a race for WorkerId {WorkerId} at {ScheduledFor}",
                 dto.WorkerId, dto.ScheduledFor);
             return Result<AppointmentResponseDTO>.Fail("This time slot is no longer available");
         }
-        catch
+
+        if (entity is null)
         {
-            await _uow.RollbackAsync();
-            throw;
+            _logger.LogWarning(
+                "Appointment creation rejected — slot taken for WorkerId {WorkerId} at {ScheduledFor}",
+                dto.WorkerId, dto.ScheduledFor);
+            return Result<AppointmentResponseDTO>.Fail("This time slot is no longer available");
         }
 
         await InvalidateAndNotifyAsync("appointments", "AppointmentsChanged");
