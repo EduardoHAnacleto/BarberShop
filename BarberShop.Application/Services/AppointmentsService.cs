@@ -4,6 +4,7 @@ using BarberShop.Application.DTOs;
 using BarberShop.Application.Interfaces;
 using BarberShop.Domain.Models;
 using Microsoft.Extensions.Logging;
+using System.Data;
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
 
@@ -48,6 +49,7 @@ public class AppointmentsService : BaseService, IAppointmentsService
     private readonly IMapper _mapper;
     private readonly ILogger<AppointmentsService> _logger;
     private readonly IWaitlistService _waitlist;
+    private readonly IShopClock _clock;
 
     public AppointmentsService(
         IUnitOfWork uow,
@@ -55,13 +57,34 @@ public class AppointmentsService : BaseService, IAppointmentsService
         IRedisService redis,
         INotificationPublisher notifications,
         ILogger<AppointmentsService> logger,
-        IWaitlistService waitlist) : base(redis, notifications)
+        IWaitlistService waitlist,
+        IShopClock clock) : base(redis, notifications)
     {
         _uow = uow;
         _mapper = mapper;
         _logger = logger;
         _waitlist = waitlist;
+        _clock = clock;
     }
+
+    /// <summary>
+    /// Rejects a time that has already gone by in the shop's own clock.
+    ///
+    /// AppointmentRequestValidator carries this rule, but nothing runs it:
+    /// validators are registered "for manual use in the service layer" and no
+    /// service calls them, so ModelState.IsValid in the controller only ever
+    /// reflects DataAnnotations. Booking a slot in the past returned 201.
+    ///
+    /// The rule also compared against DateTime.UtcNow, which is wrong here for
+    /// the same reason the availability grid was: ScheduledFor is naive
+    /// wall-clock in the shop's zone, so comparing it to UTC is off by the
+    /// shop's offset — thirteen hours for the seeded Auckland shop, enough to
+    /// accept a whole day of past slots.
+    /// </summary>
+    private string? PastTimeError(DateTime scheduledFor) =>
+        scheduledFor <= _clock.Now
+            ? "That time has already passed. Pick a later slot."
+            : null;
 
     // =========================
     // GET ALL
@@ -175,18 +198,60 @@ public class AppointmentsService : BaseService, IAppointmentsService
         // Server-side conflict guard: even though the booking UI only offers
         // free slots, two clients can race for the same one. Reject overlaps
         // for the same worker so the double-booking never reaches the database.
-        if (await HasConflictAsync(dto.WorkerId, dto.ServiceId, dto.ScheduledFor))
+        if (PastTimeError(dto.ScheduledFor) is { } pastError)
         {
             _logger.LogWarning(
-                "Appointment creation rejected — slot taken for WorkerId {WorkerId} at {ScheduledFor}",
-                dto.WorkerId, dto.ScheduledFor);
-            return Result<AppointmentResponseDTO>.Fail("This time slot is no longer available");
+                "Appointment creation rejected — {ScheduledFor} is in the past (shop time {Now})",
+                dto.ScheduledFor, _clock.Now);
+            return Result<AppointmentResponseDTO>.Fail(pastError);
         }
 
         var entity = _mapper.Map<Appointment>(dto);
 
-        await _uow.Appointments.AddAsync(entity);
-        await _uow.SaveAsync();
+        // The conflict check and the insert run as one serializable unit.
+        //
+        // They used to be a plain read followed by a write, and the comment
+        // above claimed that stopped double-booking. It did not: at READ
+        // COMMITTED two simultaneous requests both read the slot as free
+        // before either inserted, and both were accepted — a barber with two
+        // clients booked into the same half hour. Spacing the requests by a
+        // few milliseconds hid it, which is why it survived manual testing.
+        //
+        // Serializable makes the conflict query take a range lock, so the
+        // second request waits and then sees the first booking. SQL Server
+        // resolves the rarer lock cycle by aborting one side; that victim is
+        // the request that lost the race, and it gets the same answer it
+        // would have got by arriving second.
+        await _uow.BeginTransactionAsync(IsolationLevel.Serializable);
+        try
+        {
+            if (await HasConflictAsync(dto.WorkerId, dto.ServiceId, dto.ScheduledFor))
+            {
+                await _uow.RollbackAsync();
+                _logger.LogWarning(
+                    "Appointment creation rejected — slot taken for WorkerId {WorkerId} at {ScheduledFor}",
+                    dto.WorkerId, dto.ScheduledFor);
+                return Result<AppointmentResponseDTO>.Fail("This time slot is no longer available");
+            }
+
+            await _uow.Appointments.AddAsync(entity);
+            await _uow.SaveAsync();
+            await _uow.CommitAsync();
+        }
+        catch (ConcurrencyConflictException)
+        {
+            await _uow.RollbackAsync();
+            _logger.LogWarning(
+                "Appointment creation lost a race for WorkerId {WorkerId} at {ScheduledFor}",
+                dto.WorkerId, dto.ScheduledFor);
+            return Result<AppointmentResponseDTO>.Fail("This time slot is no longer available");
+        }
+        catch
+        {
+            await _uow.RollbackAsync();
+            throw;
+        }
+
         await InvalidateAndNotifyAsync("appointments", "AppointmentsChanged");
 
         stopwatch.Stop();
@@ -349,6 +414,18 @@ public class AppointmentsService : BaseService, IAppointmentsService
         {
             _logger.LogWarning("Appointment {AppointmentId} not found for update", id);
             return Result<AppointmentResponseDTO>.Ok(null);
+        }
+
+        // Only when the time actually moves. Admins legitimately update a past
+        // appointment to mark it Completed or No-show, and that must keep
+        // working — what is refused is moving one *into* the past.
+        if (dto.ScheduledFor != entity.ScheduledFor &&
+            PastTimeError(dto.ScheduledFor) is { } pastError)
+        {
+            _logger.LogWarning(
+                "Appointment {AppointmentId} reschedule rejected — {ScheduledFor} is in the past (shop time {Now})",
+                id, dto.ScheduledFor, _clock.Now);
+            return Result<AppointmentResponseDTO>.Fail(pastError);
         }
 
         // A reschedule (changed date/time) must not collide with another of the

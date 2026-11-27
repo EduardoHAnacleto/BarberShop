@@ -22,6 +22,8 @@ public class AppointmentsServiceTests
     private readonly Mock<IRedisService> _redis;
     private readonly Mock<INotificationPublisher> _notifications;
     private readonly Mock<IWaitlistService> _waitlist;
+    private readonly Mock<IShopClock> _clock;
+    private DateTime _now;
     private readonly IMapper _mapper;
     private readonly AppointmentsService _sut;
 
@@ -81,6 +83,19 @@ public class AppointmentsServiceTests
         _waitlist.Setup(w => w.NotifyWaitlistForAsync(It.IsAny<int>(), It.IsAny<DateTime>()))
             .ReturnsAsync(0);
 
+        // Create and reschedule now refuse a time that has already passed in
+        // the shop's clock, so these tests need a clock they control.
+        //
+        // Pinned rather than tied to the wall clock: the conflict cases below
+        // schedule against a hardcoded 2026-07-10, which was comfortably in
+        // the future when they were written and is now in the past. They were
+        // already time bombs; a fixed clock defuses them and makes the suite
+        // give the same answer in any year. Tests that need "now" to move
+        // assign _now themselves.
+        _now = new DateTime(2026, 07, 01, 08, 00, 00);
+        _clock = new Mock<IShopClock>();
+        _clock.SetupGet(c => c.Now).Returns(() => _now);
+
         _mapper = new MapperConfiguration(cfg =>
         {
             cfg.AddProfile<MappingProfile>();
@@ -88,7 +103,7 @@ public class AppointmentsServiceTests
 
         _sut = new AppointmentsService(
             _uow.Object, _mapper, _redis.Object, _notifications.Object,
-            NullLogger<AppointmentsService>.Instance, _waitlist.Object);
+            NullLogger<AppointmentsService>.Instance, _waitlist.Object, _clock.Object);
     }
 
     // =========================
@@ -1146,5 +1161,77 @@ public class AppointmentsServiceTests
             Times.Once);
 
         _uow.Verify(u => u.SaveAsync(), Times.Once);
+    }
+
+    // =========================
+    // PAST-TIME GUARD
+    // =========================
+
+    // AppointmentRequestValidator carries a "must be a future date" rule, but
+    // nothing invokes it: validators are registered for manual use and no
+    // service calls them, so ModelState.IsValid reflects DataAnnotations only.
+    // Booking a slot that had already gone by returned 201. The rule also
+    // compared against DateTime.UtcNow, which is the wrong clock — ScheduledFor
+    // is naive wall-clock in the shop's zone.
+
+    [Fact]
+    public async Task Create_WhenSlotAlreadyPassed_Fails()
+    {
+        var dto = MakeRequestDTO(scheduledFor: _now.AddHours(-1));
+
+        var result = await _sut.Create(dto);
+
+        result.Success.Should().BeFalse();
+        result.Error.Should().Contain("already passed");
+        _uow.Verify(u => u.SaveAsync(), Times.Never);
+    }
+
+    [Fact]
+    public async Task Create_UsesShopClockNotUtc()
+    {
+        // The shop runs ahead of UTC (Auckland is +13 in summer), so a slot
+        // can be past locally while still "future" against UtcNow. Comparing
+        // to UTC accepted a whole day of gone-by slots.
+        _now = DateTime.UtcNow.AddHours(13);
+        var dto = MakeRequestDTO(scheduledFor: DateTime.UtcNow.AddHours(2));
+
+        var result = await _sut.Create(dto);
+
+        result.Success.Should().BeFalse();
+        result.Error.Should().Contain("already passed");
+    }
+
+    [Fact]
+    public async Task Update_RescheduleIntoThePast_Fails()
+    {
+        var existing = MakeAppointment(1);
+        existing.ScheduledFor = _now.AddDays(1);
+        _appointmentRepo.Setup(r => r.GetByIdAsync(1, It.IsAny<System.Linq.Expressions.Expression<Func<Appointment, object>>[]>()))
+            .ReturnsAsync(existing);
+
+        var dto = MakeRequestDTO(scheduledFor: _now.AddHours(-2));
+        var result = await _sut.Update(1, dto);
+
+        result.Success.Should().BeFalse();
+        result.Error.Should().Contain("already passed");
+    }
+
+    [Fact]
+    public async Task Update_OfAPastAppointmentWithoutMovingIt_StillSucceeds()
+    {
+        // Marking a finished appointment Completed or No-show happens after
+        // its time has passed. Only *moving* one into the past is refused.
+        var past = _now.AddHours(-3);
+        var existing = MakeAppointment(1);
+        existing.ScheduledFor = past;
+        _appointmentRepo.Setup(r => r.GetByIdAsync(1, It.IsAny<System.Linq.Expressions.Expression<Func<Appointment, object>>[]>()))
+            .ReturnsAsync(existing);
+
+        var dto = MakeRequestDTO(scheduledFor: past);
+        dto.Status = Status.Completed;
+
+        var result = await _sut.Update(1, dto);
+
+        result.Success.Should().BeTrue();
     }
 }
