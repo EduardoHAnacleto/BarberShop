@@ -10,11 +10,20 @@ namespace BarberShop.Application.Services
         {
             // Service
             CreateMap<Service, ServiceDTO>();
-            CreateMap<ServiceDTO, Service>();   
+            // Id ignored for the same reason as User and Worker below: Update
+            // maps the DTO onto an entity EF is already tracking, and the
+            // client does not send an Id (the route carries it), so AutoMapper
+            // wrote 0 over the primary key. EF then refused the whole save
+            // with "The property 'Service.Id' is part of a key and so cannot
+            // be modified", which the global handler reported as a bare 409 —
+            // editing any service was impossible.
+            CreateMap<ServiceDTO, Service>()
+                .ForMember(dest => dest.Id, opt => opt.Ignore());
 
             // Customer
             CreateMap<Customer, CustomerDTO>();
-            CreateMap<CustomerDTO, Customer>(); 
+            CreateMap<CustomerDTO, Customer>()
+                .ForMember(dest => dest.Id, opt => opt.Ignore());
 
             // Worker
             CreateMap<Worker, WorkerDTO>();
@@ -28,6 +37,7 @@ namespace BarberShop.Application.Services
 
             // Appointment
             CreateMap<AppointmentRequestDTO, Appointment>()
+                .ForMember(dest => dest.Id, opt => opt.Ignore())
                 .ForMember(dest => dest.CompletedAt,
                     opt => opt.Ignore());
             CreateMap<Appointment, AppointmentResponseDTO>()
@@ -59,10 +69,16 @@ namespace BarberShop.Application.Services
             CreateMap<User, UserResponseDTO>(); 
 
             // BusinessSchedule
-            CreateMap<BusinessSchedule, BusinessScheduleDTO>().ReverseMap();
+            // The inbound half of ReverseMap feeds the same in-place update as
+            // Service and Customer above, so it needs the same key guard.
+            CreateMap<BusinessSchedule, BusinessScheduleDTO>()
+                .ReverseMap()
+                .ForMember(dest => dest.Id, opt => opt.Ignore());
 
             // WorkerSchedule
-            CreateMap<WorkerSchedule, WorkerScheduleDTO>().ReverseMap();
+            CreateMap<WorkerSchedule, WorkerScheduleDTO>()
+                .ReverseMap()
+                .ForMember(dest => dest.Id, opt => opt.Ignore());
 
             // WorkingHours (Closure)
             CreateMap<ClosureDTO, WorkingHours>()
