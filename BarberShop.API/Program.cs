@@ -1,4 +1,5 @@
 using BarberShop.API.Extensions;
+using BarberShop.API.Filters;
 using BarberShop.API.Hubs;
 using BarberShop.API.Middleware;
 using BarberShop.API.Services;
@@ -22,7 +23,13 @@ var builder = WebApplication.CreateBuilder(args);
 // Controllers
 // =========================
 builder.Services.AddOpenApi();
-builder.Services.AddControllers()
+builder.Services.AddControllers(o =>
+    {
+        // Fills ModelState from the FluentValidation validators registered
+        // below, which is what makes the controllers' own
+        // `if (!ModelState.IsValid)` checks mean anything. See ValidationFilter.
+        o.Filters.Add<ValidationFilter>();
+    })
     .AddJsonOptions(o =>
         o.JsonSerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.CamelCase);
 
@@ -213,10 +220,35 @@ builder.Services.AddValidatorsFromAssemblyContaining<LoginValidator>();
 // =========================
 var app = builder.Build();
 
-app.UseForwardedHeaders(new ForwardedHeadersOptions
+// nginx runs in its own container, so it reaches the API from the Docker
+// bridge network — not loopback. This middleware trusts loopback and nothing
+// else by default, and silently DISCARDS X-Forwarded-For from any other peer:
+// every request then looked like it came from the proxy itself. That is not
+// cosmetic. The auth rate limiter partitions on
+// HttpContext.Connection.RemoteIpAddress, so one shared key meant a single
+// 30-requests-per-minute budget for login, register, forgot-password and
+// google-login across every client in the world — and client IPs were missing
+// from the logs.
+//
+// Only the private ranges a sidecar proxy can come from are trusted. Clearing
+// the list instead (as ASPNETCORE_FORWARDEDHEADERS_ENABLED=true does) would
+// trust every upstream, letting a caller send their own X-Forwarded-For and
+// walk straight past the rate limit. nginx uses $proxy_add_x_forwarded_for,
+// which appends the real peer last, and ForwardLimit 1 reads that last entry,
+// so a spoofed prefix is ignored.
+var forwardedHeaders = new ForwardedHeadersOptions
 {
-    ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto
-});
+    ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto,
+};
+
+foreach (var cidr in (builder.Configuration["ForwardedHeaders:KnownNetworks"]
+        ?? "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16")
+    .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+{
+    forwardedHeaders.KnownIPNetworks.Add(System.Net.IPNetwork.Parse(cidr));
+}
+
+app.UseForwardedHeaders(forwardedHeaders);
 
 app.UseHttpsRedirection();
 app.UseRouting();
@@ -231,9 +263,13 @@ app.UseCors("FrontendPolicy");
 app.UseStaticFiles();
 app.UseRateLimiter();
 
-// Swagger UI is helpful for a portfolio demo, so it stays on by default. Set
-// Swagger:Enabled=false to disable it in a hardened production deployment.
-if (builder.Configuration.GetValue("Swagger:Enabled", true))
+// Off in production unless asked for. It publishes the whole surface of the
+// API — every route, every model, every field — to anyone who finds the URL,
+// with no authentication of its own, which is a map for someone probing the
+// deployment. Outside production it stays on, because that is where it earns
+// its keep. Set Swagger:Enabled=true to put it back on a production box
+// deliberately, e.g. to demo the API.
+if (builder.Configuration.GetValue("Swagger:Enabled", !builder.Environment.IsProduction()))
 {
     app.UseSwaggerWithJwt();
 }

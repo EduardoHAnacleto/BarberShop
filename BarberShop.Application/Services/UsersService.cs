@@ -154,6 +154,19 @@ public class UsersService : BaseService, IUsersService
             return Result<UserResponseDTO>.Fail("Invalid Email");
         }
 
+        // Create needs a password; update does not. UserRequestValidator only
+        // enforces the length of one that was supplied, because the admin
+        // users form sends an empty password on an edit to mean "keep the
+        // current one" — so the model alone cannot tell the two apart. Without
+        // this check an account could be created with an empty hash: nothing
+        // would match it and nobody could sign in, or ever say why.
+        if (string.IsNullOrWhiteSpace(dto.PasswordHash))
+        {
+            _logger.LogWarning(
+                "User creation failed — no password supplied for {Email}", dto.Email);
+            return Result<UserResponseDTO>.Fail("Password is required");
+        }
+
         var exists = await _uow.Users.GetAllAsync(u => u.Email == dto.Email);
 
         if (exists.Any())
