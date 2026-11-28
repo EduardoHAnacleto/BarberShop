@@ -4,7 +4,6 @@ using BarberShop.Application.DTOs;
 using BarberShop.Application.Interfaces;
 using BarberShop.Domain.Models;
 using Microsoft.Extensions.Logging;
-using System.Data;
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
 
@@ -195,9 +194,9 @@ public class AppointmentsService : BaseService, IAppointmentsService
             "Creating appointment for CustomerId {CustomerId} with WorkerId {WorkerId} on {ScheduledFor}",
             dto.CustomerId, dto.WorkerId, dto.ScheduledFor);
 
-        // Server-side conflict guard: even though the booking UI only offers
-        // free slots, two clients can race for the same one. Reject overlaps
-        // for the same worker so the double-booking never reaches the database.
+        // A slot that has already gone by cannot be booked, however the
+        // request arrives. The grid stops offering it, but the grid is not
+        // the rule.
         if (PastTimeError(dto.ScheduledFor) is { } pastError)
         {
             _logger.LogWarning(
@@ -206,63 +205,61 @@ public class AppointmentsService : BaseService, IAppointmentsService
             return Result<AppointmentResponseDTO>.Fail(pastError);
         }
 
-        // The conflict check and the insert run as one serializable unit.
+        // Double-booking is stopped in two layers, because they catch
+        // different things.
         //
-        // They used to be a plain read followed by a write, and the comment
-        // above claimed that stopped double-booking. It did not: at READ
-        // COMMITTED two simultaneous requests both read the slot as free
-        // before either inserted, and both were accepted — a barber with two
-        // clients booked into the same half hour. Spacing the requests by a
-        // few milliseconds hid it, which is why it survived manual testing.
+        // The read below rejects *overlaps* — a 30-minute service at 11:00
+        // blocks 11:15 — which no database key can express. What it cannot do
+        // is stop a race: it used to be a plain read followed by a write, and
+        // at READ COMMITTED two simultaneous requests both saw the slot free
+        // before either inserted, so both were accepted and a barber had two
+        // clients in the same half hour. Spacing the requests by a few
+        // milliseconds hid it, which is why it survived manual testing.
         //
-        // Serializable makes the conflict query take a range lock, so the
-        // second request waits and then sees the first booking. SQL Server
-        // resolves the rarer lock cycle by aborting one side; that victim is
-        // the request that lost the race, and it gets the same answer it
-        // would have got by arriving second.
-        // The conflict check and the insert run as one serializable unit.
+        // The race is closed instead by a unique index on
+        // (WorkerId, ScheduledFor) over active bookings — the second insert
+        // simply cannot land, and Infrastructure translates the duplicate-key
+        // error into ConcurrencyConflictException, caught below.
         //
-        // They used to be a plain read followed by a write, and the comment
-        // above claimed that stopped double-booking. It did not: at READ
-        // COMMITTED two simultaneous requests both read the slot as free
-        // before either inserted, and both were accepted — a barber with two
-        // clients booked into the same half hour. Spacing the requests by a
-        // few milliseconds hid it, which is why it survived manual testing.
-        //
-        // Serializable makes the conflict query take a range lock, so the
-        // second request waits and then sees the first booking. SQL Server
-        // breaks the rarer lock cycle by aborting one side; Infrastructure
-        // translates that into ConcurrencyConflictException, and the loser
-        // gets the same answer it would have had by arriving second.
-        Appointment? entity;
-        try
-        {
-            entity = await _uow.ExecuteInTransactionAsync<Appointment?>(async () =>
-            {
-                if (await HasConflictAsync(dto.WorkerId, dto.ServiceId, dto.ScheduledFor))
-                    return null;
-
-                // Mapped per attempt: the execution strategy may retry the
-                // whole unit, and an entity left tracked by a rolled-back
-                // attempt must not be reused.
-                var created = _mapper.Map<Appointment>(dto);
-                await _uow.Appointments.AddAsync(created);
-                await _uow.SaveAsync();
-                return created;
-            }, IsolationLevel.Serializable);
-        }
-        catch (ConcurrencyConflictException)
+        // That is deliberately narrower than wrapping check and insert in a
+        // serializable transaction, which was tried first: the range locks
+        // were wide enough that bookings for *different* times of the same
+        // worker deadlocked each other, and six of eight parallel bookings
+        // for free slots were refused. A unique key contends only where a
+        // genuine duplicate exists.
+        if (await HasConflictAsync(dto.WorkerId, dto.ServiceId, dto.ScheduledFor))
         {
             _logger.LogWarning(
-                "Appointment creation lost a race for WorkerId {WorkerId} at {ScheduledFor}",
+                "Appointment creation rejected — slot taken for WorkerId {WorkerId} at {ScheduledFor}",
                 dto.WorkerId, dto.ScheduledFor);
             return Result<AppointmentResponseDTO>.Fail("This time slot is no longer available");
         }
 
-        if (entity is null)
+        // The price is read once, here, and stored on the booking. See
+        // Appointment.ServicePrice for why reports cannot read it live.
+        var service = await _uow.Services.GetByIdAsync(dto.ServiceId);
+        if (service is null)
         {
             _logger.LogWarning(
-                "Appointment creation rejected — slot taken for WorkerId {WorkerId} at {ScheduledFor}",
+                "Appointment creation rejected — ServiceId {ServiceId} does not exist",
+                dto.ServiceId);
+            return Result<AppointmentResponseDTO>.Fail("Service not found");
+        }
+
+        var entity = _mapper.Map<Appointment>(dto);
+        entity.ServicePrice = service.Price;
+
+        try
+        {
+            await _uow.Appointments.AddAsync(entity);
+            await _uow.SaveAsync();
+        }
+        catch (ConcurrencyConflictException)
+        {
+            // The index caught what the read could not: someone else booked
+            // this exact slot in the moment between them.
+            _logger.LogWarning(
+                "Appointment creation lost a race for WorkerId {WorkerId} at {ScheduledFor}",
                 dto.WorkerId, dto.ScheduledFor);
             return Result<AppointmentResponseDTO>.Fail("This time slot is no longer available");
         }
@@ -348,6 +345,9 @@ public class AppointmentsService : BaseService, IAppointmentsService
                 Status = Status.Scheduled,
                 ExtraDetails = dto.ExtraDetails,
                 RecurrenceId = recurrenceId,
+                // Every occurrence is priced at today's price, which is the
+                // price the customer was quoted for the series.
+                ServicePrice = service.Price,
             });
         }
 
@@ -456,7 +456,26 @@ public class AppointmentsService : BaseService, IAppointmentsService
         }
 
         var previousStatus = entity.Status;
+        var previousServiceId = entity.ServiceId;
         _mapper.Map(dto, entity);
+
+        // Moved to a different service, so a different thing is being sold and
+        // the stored price no longer describes it. Left alone otherwise: an
+        // admin editing a status or a time must not silently reprice a booking
+        // the customer already agreed to.
+        if (dto.ServiceId != previousServiceId)
+        {
+            var newService = await _uow.Services.GetByIdAsync(dto.ServiceId);
+            if (newService is null)
+            {
+                _logger.LogWarning(
+                    "Appointment update rejected — ServiceId {ServiceId} does not exist",
+                    dto.ServiceId);
+                return Result<AppointmentResponseDTO>.Fail("Service not found");
+            }
+
+            entity.ServicePrice = newService.Price;
+        }
 
         if (dto.Status == Status.Completed && entity.CompletedAt == null)
             entity.CompletedAt = DateTime.UtcNow;

@@ -189,6 +189,7 @@ BEGIN
         [AppointmentCustomerId]   INT            NOT NULL,
         [AppointmentServiceId]    INT            NOT NULL,
         [AppointmentScheduledFor] DATETIME2      NOT NULL,
+        [AppointmentServicePrice] DECIMAL(10,2)  NOT NULL DEFAULT 0,
         [AppointmentStatus]       INT            NOT NULL DEFAULT 0,
         [AppointmentCompletedAt]  DATETIME2      NULL,
         [AppointmentExtraDetails] NVARCHAR(500)  NOT NULL DEFAULT '',
@@ -383,6 +384,60 @@ GO
 IF NOT EXISTS (SELECT * FROM sys.indexes WHERE name = 'IX_Appointments_ScheduledFor')
     CREATE INDEX [IX_Appointments_ScheduledFor]
         ON [dbo].[Appointments] ([AppointmentScheduledFor]);
+GO
+
+-- One active booking per worker per start time.
+--
+-- Enforced here because the application cannot: AppointmentsService reads
+-- "is this slot free" and then inserts, and two simultaneous requests both
+-- read free before either writes — a barber with two clients in the same
+-- half hour. Filtered to the live statuses so a cancelled (3) or deleted (4)
+-- booking releases the slot.
+--
+-- A unique key rather than a serializable transaction: wrapping the check
+-- and the insert took range locks wide enough that bookings for different
+-- times of the same worker deadlocked each other.
+-- Filtered indexes require this SET option; without it CREATE INDEX fails.
+-- ---------------------------------------------------------------------------
+-- Appointments.AppointmentServicePrice — the price charged, stored per booking
+--
+-- Revenue used to be summed from Services.ServicePrice, the price as it is
+-- today, so raising the price of a haircut rewrote every haircut ever
+-- completed and last quarter's reported revenue moved. The booking now carries
+-- what it was worth when it was made.
+--
+-- For a database that already has the table: add the column, then fill the
+-- existing rows from the current price list. That is the best available
+-- estimate of what was charged — the old figures were computed that way, so
+-- nothing moves at the moment of the change; it only stops moving afterwards.
+--
+-- The UPDATE goes through EXEC on purpose. SQL Server compiles a batch as a
+-- unit, so an UPDATE naming a column that the ALTER above it adds fails on
+-- "Invalid column name" — the column does not exist yet at compile time.
+-- EXEC compiles its string when it runs, by which point it does.
+-- ---------------------------------------------------------------------------
+IF NOT EXISTS (
+    SELECT * FROM sys.columns
+    WHERE object_id = OBJECT_ID(N'[dbo].[Appointments]')
+      AND name = 'AppointmentServicePrice')
+BEGIN
+    ALTER TABLE [dbo].[Appointments]
+        ADD [AppointmentServicePrice] DECIMAL(10,2) NOT NULL
+            CONSTRAINT [DF_Appointments_ServicePrice] DEFAULT (0);
+
+    EXEC('UPDATE a SET a.[AppointmentServicePrice] = s.[ServicePrice]
+          FROM [dbo].[Appointments] a
+          INNER JOIN [dbo].[Services] s ON s.[ServiceId] = a.[AppointmentServiceId];');
+END
+GO
+
+SET QUOTED_IDENTIFIER ON;
+GO
+
+IF NOT EXISTS (SELECT * FROM sys.indexes WHERE name = 'UX_Appointments_Worker_ScheduledFor_Active')
+    CREATE UNIQUE INDEX [UX_Appointments_Worker_ScheduledFor_Active]
+        ON [dbo].[Appointments] ([AppointmentWorkerId], [AppointmentScheduledFor])
+        WHERE [AppointmentStatus] IN (0, 1);
 GO
 
 IF NOT EXISTS (SELECT * FROM sys.indexes WHERE name = 'IX_Reviews_WorkerId')

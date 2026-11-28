@@ -3,14 +3,12 @@ using BarberShop.Application.Interfaces;
 using BarberShop.Infrastructure.Data;
 using BarberShop.Infrastructure.Repositories;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.EntityFrameworkCore.Storage;
 
 namespace BarberShop.Infrastructure.UnitOfWork;
 
 public class UnitOfWork : IUnitOfWork
 {
     private readonly AppDbContext _context;
-    private IDbContextTransaction? _transaction;
 
     public IAppointmentRepository Appointments { get; }
     public ICustomerRepository Customers { get; }
@@ -63,15 +61,15 @@ public class UnitOfWork : IUnitOfWork
     {
         for (Exception? e = ex; e is not null; e = e.InnerException)
         {
+            // 2601/2627 unique index or constraint violation — the booking
+            // key rejecting a duplicate slot. 1205 deadlock victim,
+            // 3960/41302 snapshot and serializable update conflicts.
             if (e is Microsoft.Data.SqlClient.SqlException sql &&
-                sql.Number is 1205 or 3960 or 41302)
+                sql.Number is 2601 or 2627 or 1205 or 3960 or 41302)
                 return true;
         }
         return false;
     }
-
-    public async Task BeginTransactionAsync()
-        => _transaction = await _context.Database.BeginTransactionAsync();
 
     public async Task<T> ExecuteInTransactionAsync<T>(
         Func<Task<T>> operation,
@@ -99,24 +97,5 @@ public class UnitOfWork : IUnitOfWork
         });
     }
 
-    public async Task CommitAsync()
-    {
-        await _transaction!.CommitAsync();
-        _transaction.Dispose();
-        _transaction = null;
-    }
-
-    public async Task RollbackAsync()
-    {
-        if (_transaction is null) return;
-        await _transaction.RollbackAsync();
-        _transaction.Dispose();
-        _transaction = null;
-    }
-
-    public void Dispose()
-    {
-        _transaction?.Dispose();
-        _context.Dispose();
-    }
+    public void Dispose() => _context.Dispose();
 }

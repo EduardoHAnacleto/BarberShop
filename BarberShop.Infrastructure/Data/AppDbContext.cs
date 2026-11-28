@@ -139,6 +139,11 @@ public class AppDbContext : DbContext
 
             entity.Property(e => e.Status).HasColumnName("AppointmentStatus");
             entity.Property(e => e.ScheduledFor).HasColumnName("AppointmentScheduledFor");
+            // Same precision as Services.ServicePrice, so a snapshot is exact
+            // rather than nearly the price that was charged.
+            entity.Property(e => e.ServicePrice)
+                  .HasColumnName("AppointmentServicePrice")
+                  .HasPrecision(10, 2);
             entity.Property(e => e.ExtraDetails).HasColumnName("AppointmentExtraDetails").HasMaxLength(500);
             // ScheduledFor is deliberately left out of the UTC conversion below
             // — it's shop-local wall-clock time, not a UTC instant.
@@ -154,6 +159,36 @@ public class AppDbContext : DbContext
             // WorkerId/CustomerId/ServiceId.
             entity.HasIndex(e => e.ScheduledFor);
             entity.HasIndex(e => e.Status);
+
+            // Declared, and named as database/schema.sql names it, for two
+            // reasons. It is the index that serves the booking path's hottest
+            // query — AppointmentRepository.GetByWorker reads a worker's
+            // appointments across *every* status, which the filtered unique
+            // index below cannot answer. And left undeclared, EF treats it as
+            // the foreign key's convention index and considers it redundant
+            // once an index leading with the same column exists: the first
+            // migration generated after adding that index dropped this one.
+            entity.HasIndex(e => e.WorkerId)
+                  .HasDatabaseName("IX_Appointments_WorkerId");
+
+            // One active booking per worker per start time, enforced by the
+            // database because the application cannot: the service reads
+            // "is this slot free" and then inserts, and two simultaneous
+            // requests both read free before either writes. Filtered to the
+            // live statuses (0 Scheduled, 1 OnGoing) so a cancelled or
+            // deleted booking releases the slot.
+            //
+            // A key rather than a serializable transaction: wrapping the
+            // check and the insert took range locks wide enough that
+            // bookings for different times of the same worker deadlocked
+            // each other. A unique index contends only on a real duplicate.
+            entity.HasIndex(e => new { e.WorkerId, e.ScheduledFor })
+                  .IsUnique()
+                  // Raw SQL, so it names the COLUMN, not the property: Status
+                  // is mapped to AppointmentStatus above, and a migration
+                  // generated from "[Status]" fails on an invalid column name.
+                  .HasFilter("[AppointmentStatus] IN (0, 1)")
+                  .HasDatabaseName("UX_Appointments_Worker_ScheduledFor_Active");
 
             entity.HasOne(e => e.Customer)
                   .WithMany()

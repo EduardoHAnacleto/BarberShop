@@ -14,27 +14,27 @@ public interface IUnitOfWork : IDisposable
     IWorkerScheduleRepository WorkerSchedules { get; }
 
     Task<int> SaveAsync();
-    Task BeginTransactionAsync();
 
     /// <summary>
     /// Runs <paramref name="operation"/> inside one transaction at the given
     /// isolation level, committing on success and rolling back on failure.
     ///
-    /// Needed for check-then-insert guards: booking reads "is this slot free"
-    /// and then inserts, and at the default READ COMMITTED two concurrent
-    /// requests both read "free" before either writes. Serializable makes the
-    /// read take a range lock so the second one waits.
+    /// This is the only way to span several writes in one transaction here.
+    /// The context is configured with EnableRetryOnFailure, and that
+    /// execution strategy refuses user-initiated transactions outright:
+    /// BeginTransaction/Commit as separate calls throw
+    /// InvalidOperationException on the first line, every time. Those three
+    /// methods used to sit on this interface and a caller reached for them,
+    /// which is how first-time Google sign-in came to be permanently broken.
     ///
-    /// Not BeginTransaction/Commit as separate calls: the context is
-    /// configured with EnableRetryOnFailure, and its execution strategy
-    /// refuses user-initiated transactions unless the whole unit can be
-    /// retried as one. The operation may therefore run more than once, so it
-    /// must be safe to repeat — re-reading its own preconditions, not
-    /// carrying state from a previous attempt.
+    /// The operation may run more than once, so it must be safe to repeat:
+    /// re-read its own preconditions, and carry no state from a previous
+    /// attempt (map entities inside the delegate, not outside it).
+    ///
+    /// For a single SaveChangesAsync you need none of this — EF Core already
+    /// wraps one call in its own retryable transaction.
     /// </summary>
     Task<T> ExecuteInTransactionAsync<T>(
         Func<Task<T>> operation,
         System.Data.IsolationLevel isolationLevel);
-    Task CommitAsync();
-    Task RollbackAsync();
 }
