@@ -234,10 +234,18 @@ public class AuthService : IAuthService
 
         if (user == null)
         {
-            // Check IsActive-equivalent: new Google users are created active.
-            // First-time Google sign-in: create Customer + User in a single transaction
-            // so a failed second SaveAsync does not leave an orphan Customer record.
-            await _uow.BeginTransactionAsync();
+            // First-time Google sign-in: new Google users are created
+            // active, with a Customer profile of their own.
+            //
+            // Customer and User are linked through the navigation property
+            // rather than a pre-fetched Id, so both rows insert in a single
+            // SaveChangesAsync — one implicit transaction EF Core can retry
+            // as a unit. This used to open a manual transaction, which
+            // EnableRetryOnFailure rejects outright: BeginTransactionAsync
+            // threw InvalidOperationException every time, the catch below
+            // turned it into "Registration failed. Please try again.", and
+            // first-time Google sign-in never worked. Same shape as
+            // RegisterAsync, for the same reason.
             try
             {
                 var customerName = !string.IsNullOrWhiteSpace(payload.Name)
@@ -251,7 +259,6 @@ public class AuthService : IAuthService
                     PhoneNumber = string.Empty,
                 };
                 await _uow.Customers.AddAsync(customer);
-                await _uow.SaveAsync();
 
                 user = new User
                 {
@@ -260,12 +267,18 @@ public class AuthService : IAuthService
                     UserRole = UserRoles.Client,
                     IsActive = true,
                     PasswordHash = string.Empty,
-                    CustomerId = customer.Id,
+                    Customer = customer,
                 };
 
                 await _uow.Users.AddAsync(user);
                 await _uow.SaveAsync();
-                await _uow.CommitAsync();
+
+                // UsersService invalidates "users" on its own create/update/
+                // delete, but self-registration writes the row from here, so
+                // the admin users table kept serving a list without the new
+                // account until the cache expired. Same reason the lockout
+                // transitions above invalidate.
+                await _redis.InvalidateByPrefixAsync("users");
 
                 _logger.LogInformation(
                     "New user created via Google login: {Email} (CustomerId {CustomerId})",
@@ -273,7 +286,8 @@ public class AuthService : IAuthService
             }
             catch (Exception ex)
             {
-                await _uow.RollbackAsync();
+                // Nothing to roll back: the single SaveChangesAsync either
+                // inserted both rows or neither.
                 _logger.LogError(ex, "Google registration failed for {Email}", email);
                 return Result<AuthResponseDTO>.Fail("Registration failed. Please try again.");
             }
@@ -385,6 +399,10 @@ public class AuthService : IAuthService
             // with the short default lifetime; signing in afterwards is where
             // the user opts into a persistent one.
             var token = _token.GenerateToken(user);
+
+            // See the Google path above: the admin users list is cached and
+            // this is the other place a user row is born outside UsersService.
+            await _redis.InvalidateByPrefixAsync("users");
 
             _loginSuccess.Add(1, new TagList { { "user.role", user.UserRole.ToString() } });
             _logger.LogInformation(

@@ -34,9 +34,6 @@ public class AuthServiceTests
         _uow.Setup(u => u.Users).Returns(_userRepo.Object);
         _uow.Setup(u => u.Customers).Returns(_customerRepo.Object);
         _uow.Setup(u => u.SaveAsync()).ReturnsAsync(1);
-        _uow.Setup(u => u.BeginTransactionAsync()).Returns(Task.CompletedTask);
-        _uow.Setup(u => u.CommitAsync()).Returns(Task.CompletedTask);
-        _uow.Setup(u => u.RollbackAsync()).Returns(Task.CompletedTask);
 
         _stamps = new Mock<ISecurityStampService>();
         _stamps.Setup(s => s.InvalidateCacheAsync(It.IsAny<int>()))
@@ -670,12 +667,13 @@ public class AuthServiceTests
         result.Data.Email.Should().Be("john@barbershop.com");
         result.Data.UserRole.Should().Be(UserRoles.Client.ToString());
 
-        // Customer + User must insert via a single SaveChangesAsync (linked
-        // through the Customer navigation property) so the whole operation
-        // stays inside one retryable transaction under EnableRetryOnFailure —
-        // see AuthService.RegisterAsync.
+        // Customer + User must insert via a single SaveChangesAsync, linked
+        // through the Customer navigation property. That one call is its own
+        // retryable transaction under EnableRetryOnFailure; a second SaveAsync
+        // here would mean the two rows can land apart, and the manual
+        // transaction that would have covered them is not available — the
+        // execution strategy rejects it. See IUnitOfWork.
         _uow.Verify(u => u.SaveAsync(), Times.Once);
-        _uow.Verify(u => u.RollbackAsync(), Times.Never);
     }
 
     [Fact]
