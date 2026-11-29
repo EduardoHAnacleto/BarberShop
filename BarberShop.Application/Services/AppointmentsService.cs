@@ -690,9 +690,11 @@ public class AppointmentsService : BaseService, IAppointmentsService
                 // Scheduled or OnGoing claims its slot again without moving at
                 // all, as through ChangeStatus. That went unchecked here, so a
                 // PUT could put it back on top of a client booked into the
-                // slot since.
+                // slot since. A status the body leaves out is kept, so it
+                // reactivates nothing.
                 var reactivates =
-                    isStaff && !IsActive(entity.Status) && IsActive(dto.Status);
+                    isStaff && !IsActive(entity.Status) &&
+                    dto.Status is { } requestedStatus && IsActive(requestedStatus);
 
                 if ((slotMoves || reactivates) &&
                     await HasConflictAsync(targetWorkerId, serviceId, dto.ScheduledFor, id))
@@ -748,7 +750,7 @@ public class AppointmentsService : BaseService, IAppointmentsService
                     if (dto.CustomerId != entity.CustomerId ||
                         dto.WorkerId != entity.WorkerId ||
                         dto.ServiceId != entity.ServiceId ||
-                        dto.Status != entity.Status)
+                        (dto.Status is { } askedStatus && askedStatus != entity.Status))
                     {
                         _logger.LogWarning(
                             "Appointment {AppointmentId} update kept customer {CustomerId}, worker {WorkerId}, service {ServiceId} and status {Status} — the caller asked for {RequestedCustomerId}, {RequestedWorkerId}, {RequestedServiceId} and {RequestedStatus} but may only change the time",

@@ -2164,6 +2164,33 @@ public class AppointmentsServiceTests
         _uow.Verify(u => u.SaveAsync(), Times.Once);
     }
 
+    // AppointmentRequestDTO.Status was the plain enum, so a staff PUT that
+    // left status out was read as its default, Scheduled: a completed booking
+    // went back on the calendar, out of the revenue and the loyalty count,
+    // and lost its CompletedAt. An omitted status now keeps the booking's.
+    // Built from JSON, as the API binds it.
+    [Theory]
+    [InlineData(Status.Completed)]
+    [InlineData(Status.Cancelled)]
+    [InlineData(Status.Deleted)]
+    [InlineData(Status.OnGoing)]
+    public async Task Update_ByStaff_WhenTheBodyLeavesStatusOut_KeepsIt(Status status)
+    {
+        var booking = Booking(1, "14:00", status: status);
+        booking.CompletedAt = status == Status.OnGoing ? null : EarlierEnding;
+        SetupAppointments(booking);
+        var dto = System.Text.Json.JsonSerializer.Deserialize<AppointmentRequestDTO>(
+            """{ "workerId": 1, "customerId": 1, "serviceId": 1, "scheduledFor": "2026-07-10T14:00:00", "extraDetails": "Bring the beard oil" }""",
+            new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web))!;
+
+        var result = await _sut.Update(1, dto, isStaff: true);
+
+        result.Success.Should().BeTrue();
+        booking.Status.Should().Be(status);
+        booking.CompletedAt.Should().Be(status == Status.OnGoing ? null : EarlierEnding);
+        booking.ExtraDetails.Should().Be("Bring the beard oil", "the rest of the body is still applied");
+    }
+
     // A booking that has already ended is skipped, as a Completed one always
     // was: left as it is, not returned, and no waitlist told about it. A
     // Deleted one used to be cancelled again, its CompletedAt restamped with

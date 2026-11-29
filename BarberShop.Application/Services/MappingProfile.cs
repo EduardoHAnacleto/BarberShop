@@ -45,7 +45,15 @@ namespace BarberShop.Application.Services
             CreateMap<AppointmentRequestDTO, Appointment>()
                 .ForMember(dest => dest.Id, opt => opt.Ignore())
                 .ForMember(dest => dest.CompletedAt,
-                    opt => opt.Ignore());
+                    opt => opt.Ignore())
+                // An omitted status keeps the booking's (see
+                // AppointmentRequestDTO.Status) rather than writing the old
+                // default, Scheduled, over a completed one.
+                .ForMember(dest => dest.Status, opt =>
+                {
+                    opt.PreCondition(src => src.Status.HasValue);
+                    opt.MapFrom(src => src.Status!.Value);
+                });
             CreateMap<Appointment, AppointmentResponseDTO>()
                 .ForMember(dest => dest.WorkerName,
                     opt => opt.MapFrom(src => src.Worker.Name))
