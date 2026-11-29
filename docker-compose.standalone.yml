@@ -44,18 +44,34 @@ services:
         condition: service_healthy
     environment:
       SA_PASSWORD: "BarberShop@2024"
-    # The schema is passed as an environment variable and piped into sqlcmd
-    # so the recruiter does not need any extra files on disk.
+    # The schema is written inline so the recruiter does not need any extra
+    # files on disk. It is a copy of database/schema.sql, and has to be kept
+    # in step with it: the API maps every column it knows about, so a column
+    # missing here fails every query on that table (SchemaScriptTests check
+    # the parts that matter most).
+    #
+    # Each -Q argument is one double-quoted shell string, so the SQL inside
+    # must never contain a double quote: the first one would end the string,
+    # and bash would run the rest of the script as shell commands.
+    #
+    # set -e and sqlcmd -b: stop at the first error and exit non-zero.
+    # Without them sqlcmd prints the error, carries on and exits 0, and the
+    # api (which waits for service_completed_successfully) starts against a
+    # schema missing whatever failed.
     entrypoint: /bin/bash
     command:
       - -c
       - |
-        /opt/mssql-tools18/bin/sqlcmd -S sqlserver -U sa -P "BarberShop@2024" -C -l 30 -Q "
+        set -e
+
+        /opt/mssql-tools18/bin/sqlcmd -S sqlserver -U sa -P "BarberShop@2024" -C -b -l 30 -Q "
           IF NOT EXISTS (SELECT name FROM sys.databases WHERE name = 'barbershop')
             CREATE DATABASE barbershop;
         "
 
-        /opt/mssql-tools18/bin/sqlcmd -S sqlserver -U sa -P "BarberShop@2024" -d barbershop -C -l 30 -Q "
+        /opt/mssql-tools18/bin/sqlcmd -S sqlserver -U sa -P "BarberShop@2024" -d barbershop -C -b -l 30 -Q "
+          SET QUOTED_IDENTIFIER ON;
+
           IF NOT EXISTS (SELECT * FROM sys.objects WHERE object_id = OBJECT_ID(N'[dbo].[Services]') AND type = 'U')
           BEGIN
             CREATE TABLE [dbo].[Services] (
@@ -169,6 +185,7 @@ services:
               [AppointmentCustomerId]   INT           NOT NULL,
               [AppointmentServiceId]    INT           NOT NULL,
               [AppointmentScheduledFor] DATETIME2     NOT NULL,
+              [AppointmentServicePrice] DECIMAL(10,2) NOT NULL DEFAULT 0,
               [AppointmentStatus]       INT           NOT NULL DEFAULT 0,
               [AppointmentCompletedAt]  DATETIME2     NULL,
               [AppointmentExtraDetails] NVARCHAR(500) NOT NULL DEFAULT '',
@@ -197,6 +214,49 @@ services:
           IF COL_LENGTH('dbo.Appointments', 'AppointmentReminder1hSentAt') IS NULL
           BEGIN
             ALTER TABLE [dbo].[Appointments] ADD [AppointmentReminder1hSentAt] DATETIME2 NULL;
+          END
+
+          -- The price charged, stored per booking (see database/schema.sql).
+          -- A database built by an older copy of this file has the table but
+          -- not the column: add it, then price the existing bookings from
+          -- the current price list, which is how revenue was computed until
+          -- now. The UPDATE goes through EXEC because this whole script is
+          -- one batch, compiled as a unit, and a plain UPDATE naming the
+          -- column fails before the ALTER that adds it has run.
+          IF COL_LENGTH('dbo.Appointments', 'AppointmentServicePrice') IS NULL
+          BEGIN
+            ALTER TABLE [dbo].[Appointments]
+              ADD [AppointmentServicePrice] DECIMAL(10,2) NOT NULL
+                CONSTRAINT [DF_Appointments_ServicePrice] DEFAULT (0);
+
+            EXEC('UPDATE a SET a.[AppointmentServicePrice] = s.[ServicePrice]
+                  FROM [dbo].[Appointments] a
+                  INNER JOIN [dbo].[Services] s ON s.[ServiceId] = a.[AppointmentServiceId];');
+          END
+
+          -- At most one active booking per worker per start time: the
+          -- backstop behind the per-worker booking lock in the API (see
+          -- database/schema.sql). A filtered index, hence SET
+          -- QUOTED_IDENTIFIER ON at the top of this script. Existing data
+          -- that already breaks it is reported, not repaired: which of two
+          -- customers keeps the slot is for the shop to decide.
+          IF NOT EXISTS (SELECT * FROM sys.indexes WHERE name = 'UX_Appointments_Worker_ScheduledFor_Active')
+          BEGIN
+            IF EXISTS (
+              SELECT 1
+              FROM [dbo].[Appointments]
+              WHERE [AppointmentStatus] IN (0, 1)
+              GROUP BY [AppointmentWorkerId], [AppointmentScheduledFor]
+              HAVING COUNT(*) > 1)
+            BEGIN
+              RAISERROR(N'Cannot create UX_Appointments_Worker_ScheduledFor_Active: some workers have more than one active (Scheduled or OnGoing) appointment at the same start time. This script will not choose which booking to keep. List them with: SELECT AppointmentWorkerId, AppointmentScheduledFor, COUNT(*) FROM dbo.Appointments WHERE AppointmentStatus IN (0, 1) GROUP BY AppointmentWorkerId, AppointmentScheduledFor HAVING COUNT(*) > 1; then cancel (status 3) or move the extra bookings and run this script again.', 16, 1);
+            END
+            ELSE
+            BEGIN
+              CREATE UNIQUE INDEX [UX_Appointments_Worker_ScheduledFor_Active]
+                ON [dbo].[Appointments] ([AppointmentWorkerId], [AppointmentScheduledFor])
+                WHERE [AppointmentStatus] IN (0, 1);
+            END
           END
 
           IF NOT EXISTS (SELECT * FROM sys.objects WHERE object_id = OBJECT_ID(N'[dbo].[Reviews]') AND type = 'U')
