@@ -361,16 +361,23 @@ public class UsersServiceTests
     }
 
     [Fact]
-    public async Task Update_WhenCredentialsUnchanged_KeepsStampAndPassword()
+    public async Task Update_WhenCredentialsUnchangedAndStillActive_KeepsStampAndPassword()
     {
-        // Arrange — same email, empty password means "keep current password".
+        // Arrange — same email, empty password means "keep current password",
+        // and the account stays active.
+        //
+        // This test used to edit IsActive to false as its "non-credential
+        // field", and so pinned that deactivating an account kept its
+        // sessions. It must not: see Update_WhenDeactivating_RotatesTheStamp.
+        // The rule it is here for still holds for an account left active.
         var existing = MakeUser(1);
         var originalStamp = existing.SecurityStamp;
         var originalHash = existing.PasswordHash;
 
         var dto = MakeUserRequestDTO(existing.Email);
         dto.PasswordHash = "";
-        dto.IsActive = false; // a non-credential field being edited
+        dto.IsActive = true;
+        dto.CustomerId = 7; // a non-credential field being edited
 
         _userRepo
             .Setup(r => r.GetByIdAsync(
@@ -385,7 +392,97 @@ public class UsersServiceTests
         // the stored hash must not be replaced by a hash of the empty string.
         existing.SecurityStamp.Should().Be(originalStamp);
         existing.PasswordHash.Should().Be(originalHash);
+        existing.CustomerId.Should().Be(7);
+        _stamps.Verify(s => s.InvalidateCacheAsync(It.IsAny<int>()), Times.Never);
+    }
+
+    // =========================
+    // UPDATE — DEACTIVATION ENDS SESSIONS
+    // =========================
+    // A deactivated user's tokens could keep working from a stamp cached
+    // around the commit, and reactivating the account made every one of them
+    // valid again, because nothing rotated the stamp. Deactivating now
+    // rotates it and, after the commit, invalidates the stamp cache; a
+    // reactivation leaves the new stamp in place, so the old tokens stay
+    // dead. The race itself is in Database/UserSessionRevocationTests.
+
+    private void SetupUser(User user) =>
+        _userRepo
+            .Setup(r => r.GetByIdAsync(
+                user.Id,
+                It.IsAny<System.Linq.Expressions.Expression<Func<User, object>>[]>()))
+            .ReturnsAsync(user);
+
+    // The order of the save and the cache invalidation, as they happen.
+    private List<string> RecordSaveAndInvalidation()
+    {
+        var calls = new List<string>();
+        _uow.Setup(u => u.SaveAsync()).Callback(() => calls.Add("save")).ReturnsAsync(1);
+        _stamps.Setup(s => s.InvalidateCacheAsync(It.IsAny<int>()))
+            .Callback<int>(id => calls.Add($"invalidate {id}"))
+            .Returns(Task.CompletedTask);
+        return calls;
+    }
+
+    private static UserRequestDTO KeepCredentials(User user, bool isActive)
+    {
+        var dto = MakeUserRequestDTO(user.Email);
+        dto.PasswordHash = "";
+        dto.IsActive = isActive;
+        return dto;
+    }
+
+    [Fact]
+    public async Task Update_WhenDeactivating_RotatesTheStamp()
+    {
+        var existing = MakeUser(1);
+        var originalStamp = existing.SecurityStamp;
+        var originalHash = existing.PasswordHash;
+        SetupUser(existing);
+        var calls = RecordSaveAndInvalidation();
+
+        await _sut.Update(1, KeepCredentials(existing, isActive: false));
+
         existing.IsActive.Should().BeFalse();
+        existing.SecurityStamp.Should().NotBe(originalStamp);
+        existing.PasswordHash.Should().Be(originalHash);
+        // Invalidated after the commit, never before: a check that read the
+        // version ahead of the commit could cache the old stamp under the
+        // new one (see SecurityStampService.InvalidateCacheAsync).
+        calls.Should().Equal("save", "invalidate 1");
+    }
+
+    [Fact]
+    public async Task Update_WhenReactivating_KeepsTheStampDeactivationGaveIt()
+    {
+        // The tokens from before the deactivation carry the stamp it
+        // replaced, so leaving this one alone keeps them dead; the user
+        // signs in again and gets a token with this stamp.
+        var existing = MakeUser(1);
+        existing.IsActive = false;
+        var stampAfterDeactivation = existing.SecurityStamp;
+        SetupUser(existing);
+
+        await _sut.Update(1, KeepCredentials(existing, isActive: true));
+
+        existing.IsActive.Should().BeTrue();
+        existing.SecurityStamp.Should().Be(stampAfterDeactivation);
+        _stamps.Verify(s => s.InvalidateCacheAsync(It.IsAny<int>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task Update_OfAnAccountThatStaysInactive_KeepsTheStamp()
+    {
+        // Already revoked when it was deactivated; an edit to it now has no
+        // tokens left to end.
+        var existing = MakeUser(1);
+        existing.IsActive = false;
+        var stamp = existing.SecurityStamp;
+        SetupUser(existing);
+
+        await _sut.Update(1, KeepCredentials(existing, isActive: false));
+
+        existing.SecurityStamp.Should().Be(stamp);
         _stamps.Verify(s => s.InvalidateCacheAsync(It.IsAny<int>()), Times.Never);
     }
 
@@ -489,5 +586,35 @@ public class UsersServiceTests
 
         result.Success.Should().BeFalse();
         result.Error.Should().Contain("linked records");
+    }
+
+    // =========================
+    // DELETE — ENDS SESSIONS
+    // =========================
+
+    [Fact]
+    public async Task Delete_WhenUserExists_DropsTheCachedStampAfterTheCommit()
+    {
+        // The row and its stamp go, but the per-request check reads the
+        // cached stamp first, so a copy cached around the commit kept a
+        // deleted user's tokens working until it expired.
+        SetupUser(MakeUser(1));
+        var calls = RecordSaveAndInvalidation();
+
+        await _sut.Delete(1);
+
+        calls.Should().Equal("save", "invalidate 1");
+    }
+
+    [Fact]
+    public async Task Delete_WhenRefused_LeavesTheSessionsAlone()
+    {
+        // Not deleted, so still a user, still signed in.
+        SetupUser(MakeUser(1));
+        _uow.Setup(u => u.SaveAsync()).ThrowsAsync(new InvalidOperationException("FK violation"));
+
+        await _sut.Delete(1);
+
+        _stamps.Verify(s => s.InvalidateCacheAsync(It.IsAny<int>()), Times.Never);
     }
 }

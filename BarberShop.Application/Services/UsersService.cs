@@ -225,19 +225,41 @@ public class UsersService : BaseService, IUsersService
             user.Email, dto.Email?.Trim(), StringComparison.OrdinalIgnoreCase);
         var passwordChanged = !string.IsNullOrWhiteSpace(dto.PasswordHash);
 
+        // Deactivating an account revokes its tokens the same way. It used
+        // not to. A new sign-in was refused, and the per-request check
+        // refuses an inactive user once it reads the row — but it reads the
+        // cached stamp first, and nothing invalidated that entry properly:
+        // the "users" list invalidation below happens to sweep it, but a
+        // request that had read the user just before the commit could store
+        // it again just after, and the token worked until it expired. And
+        // reactivating the account brought every old token back, since a
+        // token is good for as long as its stamp is. A new stamp, with the
+        // stamp cache's own invalidation after the commit, ends them all at
+        // once, and is still new after a reactivation, so the user signs in
+        // afresh.
+        //
+        // Only on the way out: reactivating, like any edit that leaves the
+        // account active and its credentials alone, keeps the stamp.
+        var deactivated = user.IsActive && !dto.IsActive;
+
+        var revokeTokens = emailChanged || passwordChanged || deactivated;
+
         _mapper.Map(dto, user);
 
-        if (emailChanged || passwordChanged)
+        if (revokeTokens)
             user.SecurityStamp = Guid.NewGuid().ToString("N");
 
         _uow.Users.Update(user);
         await _uow.SaveAsync();
 
-        if (emailChanged || passwordChanged)
+        if (revokeTokens)
         {
             await _stamps.InvalidateCacheAsync(id);
             _logger.LogInformation(
-                "User {UserId} credentials changed — tokens revoked", id);
+                deactivated
+                    ? "User {UserId} deactivated — tokens revoked"
+                    : "User {UserId} credentials changed — tokens revoked",
+                id);
         }
 
         await InvalidateAndNotifyAsync("users", "UsersChanged");
@@ -283,6 +305,17 @@ public class UsersService : BaseService, IUsersService
             _logger.LogWarning(ex, "User {UserId} could not be deleted — likely has linked records", id);
             return Result<UserResponseDTO>.Fail("Cannot delete this user: it has linked records.");
         }
+
+        // The row is gone, and its stamp with it, so a check that reads the
+        // database refuses every token the user held. But the check reads
+        // the cached stamp first, and the "users" sweep below can miss one
+        // stored just after it by a request that read the user just before
+        // the commit; that copy kept the token working until it expired.
+        // The stamp cache's own invalidation closes that, as on a
+        // deactivation. Only once the delete is committed: a refused one
+        // leaves the user, and their sessions, as they were.
+        await _stamps.InvalidateCacheAsync(id);
+
         await InvalidateAndNotifyAsync("users", "UsersChanged");
 
         _usersDeleted.Add(1);

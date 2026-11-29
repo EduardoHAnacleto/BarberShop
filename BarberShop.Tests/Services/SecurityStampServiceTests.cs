@@ -138,6 +138,25 @@ public class SecurityStampServiceTests
         (await _sut.ValidateAsync(UserId, "old-stamp")).Should().BeFalse();
     }
 
+    // The cached entry is only the stamp: whether the user is active is read
+    // on a miss. So a user deactivated while their stamp is cached is
+    // refused on the next request only because the deactivation invalidates
+    // the cache after its commit (UsersService.Update) — the next check then
+    // misses, reads the row, and finds it inactive, without waiting out the
+    // TTL. The deactivation also rotates the stamp, so a reactivation does
+    // not make the token good again; that half is in UsersServiceTests and
+    // Database/UserSessionRevocationTests.
+    [Fact]
+    public async Task Validate_AfterADeactivationIsCommittedAndInvalidated_RejectsTheCachedStamp()
+    {
+        (await _sut.ValidateAsync(UserId, "old-stamp")).Should().BeTrue();
+
+        _storedIsActive = false;
+        await _sut.InvalidateCacheAsync(UserId);
+
+        (await _sut.ValidateAsync(UserId, "old-stamp")).Should().BeFalse();
+    }
+
     [Fact]
     public async Task InvalidateCache_WhenRedisIsDown_DoesNotThrow()
     {
