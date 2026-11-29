@@ -676,6 +676,59 @@ public class AuthServiceTests
         _uow.Verify(u => u.SaveAsync(), Times.Once);
     }
 
+    private void SetupSuccessfulRegistration()
+    {
+        _userRepo
+            .Setup(r => r.GetByEmailAsync("john@barbershop.com"))
+            .ReturnsAsync((User?)null);
+        _customerRepo
+            .Setup(r => r.AddAsync(
+                It.IsAny<Customer>(),
+                It.IsAny<System.Linq.Expressions.Expression<Func<Customer, object>>[]>()))
+            .ReturnsAsync((Customer c, System.Linq.Expressions.Expression<Func<Customer, object>>[] _) => c);
+        _userRepo
+            .Setup(r => r.AddAsync(
+                It.IsAny<User>(),
+                It.IsAny<System.Linq.Expressions.Expression<Func<User, object>>[]>()))
+            .ReturnsAsync((User u, System.Linq.Expressions.Expression<Func<User, object>>[] _) => u);
+    }
+
+    [Fact]
+    public async Task RegisterAsync_InvalidatesTheCachedUsersAndCustomersLists()
+    {
+        // Registration creates a Customer as well as a User. Only "users" was
+        // cleared, so the admin customers list missed every new client until
+        // its cache entry expired.
+        SetupSuccessfulRegistration();
+
+        var result = await _sut.RegisterAsync(MakeRegisterDTO());
+
+        result.Success.Should().BeTrue();
+        _redis.Verify(r => r.InvalidateByPrefixAsync("users"), Times.Once);
+        _redis.Verify(r => r.InvalidateByPrefixAsync("customers"), Times.Once);
+    }
+
+    [Fact]
+    public async Task RegisterAsync_WhenRedisFailsAfterTheCommit_StillSucceeds()
+    {
+        // The account is already saved when the caches are cleared. A Redis
+        // outage used to turn that into "Registration failed", and the
+        // user's retry into "This email is already registered".
+        SetupSuccessfulRegistration();
+        _redis.Setup(r => r.InvalidateByPrefixAsync(It.IsAny<string>()))
+            .ThrowsAsync(new StackExchange.Redis.RedisConnectionException(
+                StackExchange.Redis.ConnectionFailureType.UnableToConnect, "redis is down"));
+
+        var result = await _sut.RegisterAsync(MakeRegisterDTO());
+
+        result.Success.Should().BeTrue();
+        result.Data!.Token.Should().NotBeNullOrEmpty();
+        _uow.Verify(u => u.SaveAsync(), Times.Once);
+        // One failure does not stop the other list from being tried.
+        _redis.Verify(r => r.InvalidateByPrefixAsync("users"), Times.Once);
+        _redis.Verify(r => r.InvalidateByPrefixAsync("customers"), Times.Once);
+    }
+
     [Fact]
     public async Task RegisterAsync_WhenEmailAlreadyExists_ReturnsFail()
     {

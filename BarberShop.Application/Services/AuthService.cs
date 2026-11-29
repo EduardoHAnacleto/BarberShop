@@ -273,13 +273,6 @@ public class AuthService : IAuthService
                 await _uow.Users.AddAsync(user);
                 await _uow.SaveAsync();
 
-                // UsersService invalidates "users" on its own create/update/
-                // delete, but self-registration writes the row from here, so
-                // the admin users table kept serving a list without the new
-                // account until the cache expired. Same reason the lockout
-                // transitions above invalidate.
-                await _redis.InvalidateByPrefixAsync("users");
-
                 _logger.LogInformation(
                     "New user created via Google login: {Email} (CustomerId {CustomerId})",
                     email, customer.Id);
@@ -291,6 +284,11 @@ public class AuthService : IAuthService
                 _logger.LogError(ex, "Google registration failed for {Email}", email);
                 return Result<AuthResponseDTO>.Fail("Registration failed. Please try again.");
             }
+
+            // After the try, not inside it: the account exists now, and a
+            // cache hiccup must not be reported as a failed sign-in. See
+            // InvalidateSignupCachesAsync.
+            await InvalidateSignupCachesAsync();
         }
         else
         {
@@ -367,6 +365,7 @@ public class AuthService : IAuthService
             return Result<AuthResponseDTO>.Fail("This email is already registered.");
         }
 
+        User user;
         try
         {
             // Create the customer profile and link it via the navigation property
@@ -384,7 +383,7 @@ public class AuthService : IAuthService
             await _uow.Customers.AddAsync(customer);
 
             // Create the user account with a hashed password and Client role.
-            var user = new User
+            user = new User
             {
                 Email = email,
                 PasswordHash = BCrypt.Net.BCrypt.HashPassword(dto.Password),
@@ -394,33 +393,66 @@ public class AuthService : IAuthService
             };
             await _uow.Users.AddAsync(user);
             await _uow.SaveAsync();
-
-            // Registration has no "remember me" choice, so the session starts
-            // with the short default lifetime; signing in afterwards is where
-            // the user opts into a persistent one.
-            var token = _token.GenerateToken(user);
-
-            // See the Google path above: the admin users list is cached and
-            // this is the other place a user row is born outside UsersService.
-            await _redis.InvalidateByPrefixAsync("users");
-
-            _loginSuccess.Add(1, new TagList { { "user.role", user.UserRole.ToString() } });
-            _logger.LogInformation(
-                "Client registered successfully: {Email} (UserId {UserId})",
-                email, user.Id);
-
-            return Result<AuthResponseDTO>.Ok(new AuthResponseDTO
-            {
-                Token = token,
-                Email = user.Email,
-                UserRole = user.UserRole.ToString(),
-            });
         }
         catch (Exception ex)
         {
             span?.SetStatus(ActivityStatusCode.Error, ex.Message);
             _logger.LogError(ex, "Registration failed for {Email}", email);
             return Result<AuthResponseDTO>.Fail("Registration failed. Please try again.");
+        }
+
+        // Committed. Everything from here on runs for an account that exists,
+        // so none of it may turn into "Registration failed" — the user would
+        // retry and be told the email is already registered.
+        await InvalidateSignupCachesAsync();
+
+        // Registration has no "remember me" choice, so the session starts
+        // with the short default lifetime; signing in afterwards is where
+        // the user opts into a persistent one.
+        var token = _token.GenerateToken(user);
+
+        _loginSuccess.Add(1, new TagList { { "user.role", user.UserRole.ToString() } });
+        _logger.LogInformation(
+            "Client registered successfully: {Email} (UserId {UserId})",
+            email, user.Id);
+
+        return Result<AuthResponseDTO>.Ok(new AuthResponseDTO
+        {
+            Token = token,
+            Email = user.Email,
+            UserRole = user.UserRole.ToString(),
+        });
+    }
+
+    /// <summary>
+    /// Drops the cached admin lists a self-service signup has just made stale.
+    ///
+    /// Both of them. UsersService and CustomersService invalidate their own
+    /// prefixes on their own writes, but register and first-time Google
+    /// sign-in create a User *and* a Customer from here, outside either
+    /// service — and only "users" used to be cleared, so the admin customers
+    /// list went on missing every new client for up to ten minutes.
+    ///
+    /// Best-effort, because it runs after the commit. Redis being briefly
+    /// unreachable used to surface as "Registration failed. Please try
+    /// again." for an account that had in fact been created, and the retry
+    /// then answered "This email is already registered." A stale list
+    /// corrects itself when the entry expires; a false failure does not.
+    /// </summary>
+    private async Task InvalidateSignupCachesAsync()
+    {
+        foreach (var prefix in new[] { "users", "customers" })
+        {
+            try
+            {
+                await _redis.InvalidateByPrefixAsync(prefix);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex,
+                    "Could not invalidate the cached {Prefix} list after a signup; it stays stale until it expires",
+                    prefix);
+            }
         }
     }
 
