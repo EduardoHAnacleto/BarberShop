@@ -11,7 +11,6 @@ using BarberShop.Infrastructure.Services;
 using BarberShop.Infrastructure.UnitOfWork;
 using FluentValidation;
 using Microsoft.AspNetCore.Diagnostics.HealthChecks;
-using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.EntityFrameworkCore;
 using StackExchange.Redis;
 using System.Reflection;
@@ -222,35 +221,11 @@ builder.Services.AddValidatorsFromAssemblyContaining<LoginValidator>();
 // =========================
 var app = builder.Build();
 
-// nginx runs in its own container, so it reaches the API from the Docker
-// bridge network — not loopback. This middleware trusts loopback and nothing
-// else by default, and silently DISCARDS X-Forwarded-For from any other peer:
-// every request then looked like it came from the proxy itself. That is not
-// cosmetic. The auth rate limiter partitions on
-// HttpContext.Connection.RemoteIpAddress, so one shared key meant a single
-// 30-requests-per-minute budget for login, register, forgot-password and
-// google-login across every client in the world — and client IPs were missing
-// from the logs.
-//
-// Only the private ranges a sidecar proxy can come from are trusted. Clearing
-// the list instead (as ASPNETCORE_FORWARDEDHEADERS_ENABLED=true does) would
-// trust every upstream, letting a caller send their own X-Forwarded-For and
-// walk straight past the rate limit. nginx uses $proxy_add_x_forwarded_for,
-// which appends the real peer last, and ForwardLimit 1 reads that last entry,
-// so a spoofed prefix is ignored.
-var forwardedHeaders = new ForwardedHeadersOptions
-{
-    ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto,
-};
-
-foreach (var cidr in (builder.Configuration["ForwardedHeaders:KnownNetworks"]
-        ?? "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16")
-    .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-{
-    forwardedHeaders.KnownIPNetworks.Add(System.Net.IPNetwork.Parse(cidr));
-}
-
-app.UseForwardedHeaders(forwardedHeaders);
+// Lets the real client address through nginx (and Caddy, on a rented
+// instance) so the auth rate limiter and the logs see the visitor, not the
+// proxy. Which proxies are trusted, and why the whole chain is read, is in
+// ForwardedHeadersSetup.
+app.UseForwardedHeaders(ForwardedHeadersSetup.BuildOptions(builder.Configuration));
 
 app.UseHttpsRedirection();
 app.UseRouting();
