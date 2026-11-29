@@ -582,11 +582,20 @@ public class AppointmentsService : BaseService, IAppointmentsService
                     return Result<Appointment?>.Fail(pastError);
                 }
 
-                // A reschedule (changed date/time) must not collide with
-                // another of the worker's active bookings. Exclude this
-                // appointment so its own current slot never counts as a
-                // conflict against itself.
-                if (dto.ScheduledFor != entity.ScheduledFor &&
+                // The booking lands on a different stretch of a calendar when
+                // its time moves, but just as much when it moves to another
+                // worker or to a service of another length. Only the first
+                // used to be checked, so an admin could hand a booking to a
+                // barber who was busy at that hour, or swap a 30-minute cut
+                // for a 90-minute one that ran into the next client, and both
+                // were saved. Exclude this appointment so its own current slot
+                // never counts as a conflict against itself.
+                var slotMoves =
+                    dto.ScheduledFor != entity.ScheduledFor ||
+                    dto.WorkerId != entity.WorkerId ||
+                    dto.ServiceId != entity.ServiceId;
+
+                if (slotMoves &&
                     await HasConflictAsync(dto.WorkerId, dto.ServiceId, dto.ScheduledFor, id))
                 {
                     _logger.LogWarning(

@@ -1103,6 +1103,60 @@ public class AppointmentsServiceTests
     }
 
     [Fact]
+    public async Task Update_MovingTheBookingToAWorkerWhoIsBusyThen_Fails()
+    {
+        // Same time, different barber. Only a changed time used to be
+        // checked, so this was saved and worker 2 had two clients at 14:00.
+        var entity = MakeAppointment(1, Status.Scheduled, DateTime.Parse("2026-07-10T14:00:00"));
+        _appointmentRepo
+            .Setup(r => r.GetByIdAsync(
+                1,
+                It.IsAny<System.Linq.Expressions.Expression<Func<Appointment, object>>[]>()))
+            .ReturnsAsync(entity);
+        var busy = MakeAppointment(99, Status.Scheduled, DateTime.Parse("2026-07-10T14:00:00"));
+        busy.WorkerId = 2;
+        busy.Service = new Service { Id = 9, Name = "Any", Duration = 30, Price = 10 };
+        _appointmentRepo.Setup(r => r.GetByWorker(2)).ReturnsAsync([busy]);
+        var dto = MakeRequestDTO(scheduledFor: entity.ScheduledFor);
+        dto.WorkerId = 2;
+
+        var result = await _sut.Update(1, dto, canChangeStatus: true);
+
+        result.Success.Should().BeFalse();
+        result.Error.Should().Be("This time slot is no longer available");
+        entity.WorkerId.Should().Be(1);
+        ShouldHaveStagedNothing();
+    }
+
+    [Fact]
+    public async Task Update_SwitchingToALongerServiceThatRunsIntoTheNextBooking_Fails()
+    {
+        // 14:00 for 30 minutes fits; the same start for 60 minutes runs into
+        // the 14:30 client.
+        var entity = MakeAppointment(1, Status.Scheduled, DateTime.Parse("2026-07-10T14:00:00"));
+        _appointmentRepo
+            .Setup(r => r.GetByIdAsync(
+                1,
+                It.IsAny<System.Linq.Expressions.Expression<Func<Appointment, object>>[]>()))
+            .ReturnsAsync(entity);
+        SetupExistingAppointment("14:30", 30);
+        _serviceRepo
+            .Setup(r => r.GetByIdAsync(
+                2,
+                It.IsAny<System.Linq.Expressions.Expression<Func<Service, object>>[]>()))
+            .ReturnsAsync(new Service { Id = 2, Name = "Cut and beard", Duration = 60, Price = 60 });
+        var dto = MakeRequestDTO(scheduledFor: entity.ScheduledFor);
+        dto.ServiceId = 2;
+
+        var result = await _sut.Update(1, dto, canChangeStatus: true);
+
+        result.Success.Should().BeFalse();
+        result.Error.Should().Be("This time slot is no longer available");
+        entity.ServiceId.Should().Be(1);
+        ShouldHaveStagedNothing();
+    }
+
+    [Fact]
     public async Task Update_WhenTheBookingChangedWorkerBeforeTheLock_ReturnsAConflictAndWritesNothing()
     {
         // Read with worker 1, but by the time the lock on worker 1 was granted
