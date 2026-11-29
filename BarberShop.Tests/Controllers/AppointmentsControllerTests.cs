@@ -223,6 +223,38 @@ public class AppointmentsControllerTests
     }
 
     // =========================
+    // CHANGE STATUS
+    // =========================
+
+    [Fact]
+    public async Task ChangeStatus_WhenTheCallerIsTheBookingsCustomer_ReturnsForbid()
+    {
+        // The customer owns the booking (CanMutateAsync would say yes) but
+        // may not declare it Completed.
+        SetCaller(10, "Client");
+        _access.Setup(a => a.CanMutateAsync(10, false, It.IsAny<IEnumerable<int>>())).ReturnsAsync(true);
+        _access.Setup(a => a.CanChangeStatusAsync(10, false, 50)).ReturnsAsync(false);
+
+        var result = await _sut.ChangeStatus(50, new ChangeStatusDTO { Status = Domain.Models.Status.Completed });
+
+        result.Should().BeOfType<ForbidResult>();
+        _service.Verify(s => s.ChangeStatus(It.IsAny<int>(), It.IsAny<Domain.Models.Status>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task ChangeStatus_WhenTheCallerIsTheAssignedWorker_ChangesIt()
+    {
+        SetCaller(20, "User");
+        _access.Setup(a => a.CanChangeStatusAsync(20, false, 50)).ReturnsAsync(true);
+        _service.Setup(s => s.ChangeStatus(50, Domain.Models.Status.Completed))
+            .ReturnsAsync(Result<AppointmentResponseDTO>.Ok(new AppointmentResponseDTO { Id = 50 }));
+
+        var result = await _sut.ChangeStatus(50, new ChangeStatusDTO { Status = Domain.Models.Status.Completed });
+
+        result.Should().BeOfType<OkObjectResult>();
+    }
+
+    // =========================
     // CREATE RECURRING
     // =========================
 

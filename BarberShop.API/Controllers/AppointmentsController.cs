@@ -143,10 +143,14 @@ public class AppointmentsController : ControllerBase
 
     // Status transition for the worker portal: a worker may start, complete or
     // mark as no-show an appointment assigned to them (admins, any).
+    //
+    // CanChangeStatusAsync, not CanMutateAsync: the latter also admits the
+    // booking's customer, who could then PATCH their own appointment to
+    // Completed — the same hole Update closes for PUT, one request away.
     [HttpPatch("{id:int}/status")]
     public async Task<IActionResult> ChangeStatus(int id, [FromBody] ChangeStatusDTO dto)
     {
-        if (!await _access.CanMutateAsync(CallerUserId, CallerIsAdmin, new[] { id }))
+        if (!await _access.CanChangeStatusAsync(CallerUserId, CallerIsAdmin, id))
             return Forbid();
 
         var result = await _service.ChangeStatus(id, dto.Status);
