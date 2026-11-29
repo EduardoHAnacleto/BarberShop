@@ -110,7 +110,14 @@ public class AuthService : IAuthService
             return Result<AuthResponseDTO>.Fail("Account is locked");
         }
 
-        if (!BCrypt.Net.BCrypt.Verify(dto.Password, user.PasswordHash))
+        // Counted even for an account with no password (see PasswordMatches).
+        // Nobody can guess their way into one, so the lockout protects
+        // nothing there — but skipping it would make such an account answer
+        // "Invalid credentials" for ever where any other says "Account is
+        // locked" after five tries, which tells a stranger which addresses
+        // sign in only with Google. Locking it costs its owner nothing:
+        // Google sign-in does not consult LockoutEnd.
+        if (!PasswordMatches(dto.Password, user.PasswordHash))
         {
             user.FailedLoginAttempts++;
 
@@ -514,7 +521,7 @@ public class AuthService : IAuthService
         if (user == null)
             return Result<bool>.Fail("User not found");
 
-        if (!BCrypt.Net.BCrypt.Verify(currentPassword, user.PasswordHash))
+        if (!PasswordMatches(currentPassword, user.PasswordHash))
         {
             _logger.LogWarning(
                 "Change password failed — wrong current password for UserId {UserId}", userId);
@@ -613,6 +620,20 @@ public class AuthService : IAuthService
 
         return Result<bool>.Ok(true);
     }
+
+    /// <summary>
+    /// Whether <paramref name="password"/> is this account's password.
+    ///
+    /// An account created by first-time Google sign-in has no password: its
+    /// PasswordHash is empty. BCrypt.Verify does not return false for that, it
+    /// throws ArgumentException ("salt cannot be null or empty"), and the
+    /// global handler turned that into a 400 of its own — a different answer
+    /// from a wrong password, so trying any password against an address
+    /// revealed that it was a Google-only account, and the failed attempt was
+    /// never counted. No password matches an account that has none.
+    /// </summary>
+    private static bool PasswordMatches(string password, string? passwordHash) =>
+        !string.IsNullOrEmpty(passwordHash) && BCrypt.Net.BCrypt.Verify(password, passwordHash);
 
     // Cryptographically random, URL-safe token — not the JWT/BCrypt libraries
     // already in use, so a dedicated generator instead of overloading either.

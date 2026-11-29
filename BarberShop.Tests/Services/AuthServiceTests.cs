@@ -270,6 +270,46 @@ public class AuthServiceTests
         _uow.Verify(u => u.SaveAsync(), Times.Once);
     }
 
+    // A first-time Google user is stored with no password at all
+    // (PasswordHash = ""). BCrypt.Verify throws on an empty hash, so a
+    // password attempt on such an account came back as an exception — a
+    // response that told the caller "this is a Google-only account" — and
+    // skipped the failed-attempt counter.
+    private static User MakeGoogleOnlyUser(int failedAttempts = 0)
+    {
+        var user = MakeUser(failedAttempts: failedAttempts);
+        user.PasswordHash = string.Empty;
+        user.GoogleId = "google-subject-123";
+        return user;
+    }
+
+    [Fact]
+    public async Task LoginAsync_OnAnAccountWithNoPassword_FailsLikeAWrongPassword()
+    {
+        var user = MakeGoogleOnlyUser();
+        _userRepo.Setup(r => r.GetByEmailAsync("john@barbershop.com")).ReturnsAsync(user);
+
+        var result = await _sut.LoginAsync(MakeLoginDTO(password: "anything123"));
+
+        result.Success.Should().BeFalse();
+        result.Error.Should().Be("Invalid credentials");
+        // Counted like any wrong password, so the account behaves the same
+        // way at the fifth attempt too.
+        user.FailedLoginAttempts.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task LoginAsync_OnAnAccountWithNoPassword_LocksAtFiveAttemptsLikeAnyOther()
+    {
+        var user = MakeGoogleOnlyUser(failedAttempts: 4);
+        _userRepo.Setup(r => r.GetByEmailAsync("john@barbershop.com")).ReturnsAsync(user);
+
+        var result = await _sut.LoginAsync(MakeLoginDTO(password: "anything123"));
+
+        result.Error.Should().Be("Invalid credentials");
+        user.LockoutEnd.Should().NotBeNull();
+    }
+
     [Fact]
     public async Task LoginAsync_WhenFailedAttemptsReachFive_LocksAccount()
     {
@@ -366,6 +406,24 @@ public class AuthServiceTests
         result.Error.Should().Be("Current password is incorrect");
         _uow.Verify(u => u.SaveAsync(), Times.Never);
         _stamps.Verify(s => s.InvalidateCacheAsync(It.IsAny<int>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task ChangePassword_OnAnAccountWithNoPassword_FailsLikeAWrongPassword()
+    {
+        var user = MakeGoogleOnlyUser();
+        _userRepo
+            .Setup(r => r.GetByIdAsync(
+                1,
+                It.IsAny<System.Linq.Expressions.Expression<Func<User, object>>[]>()))
+            .ReturnsAsync(user);
+
+        var result = await _sut.ChangePasswordAsync(1, "anything123", "NewPass@456");
+
+        result.Success.Should().BeFalse();
+        result.Error.Should().Be("Current password is incorrect");
+        user.PasswordHash.Should().BeEmpty();
+        _uow.Verify(u => u.SaveAsync(), Times.Never);
     }
 
     [Fact]
