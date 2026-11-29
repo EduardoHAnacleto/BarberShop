@@ -185,6 +185,8 @@ builder.Services.AddScoped<IWaitlistService, WaitlistService>();
 builder.Services.AddScoped<IWorkerScheduleService, WorkerScheduleService>();
 builder.Services.AddSingleton<IShopClock, ShopClock>();
 builder.Services.AddSingleton<TokenService>();
+builder.Services.AddSingleton<IBookingTokenService>(sp => new BookingTokenService(
+    sp.GetRequiredService<IConfiguration>(), TimeProvider.System));
 builder.Services.AddSingleton<IGoogleTokenValidator, GoogleTokenValidator>();
 builder.Services.AddScoped<INotificationPublisher, SignalRNotificationPublisher>();
 
@@ -232,6 +234,11 @@ var app = builder.Build();
 // Resolving it here turns that into a failed startup whose log names the
 // setting.
 app.Services.GetRequiredService<IShopClock>();
+
+// Built now for the same reason: a missing or short signing key would
+// otherwise surface as a 409 the first time anyone books or enters their
+// details, not as a failed startup that names Booking:TokenKey or Jwt:Key.
+app.Services.GetRequiredService<IBookingTokenService>();
 
 // Lets the real client address through nginx (and Caddy, on a rented
 // instance) so the auth rate limiter and the logs see the visitor, not the
