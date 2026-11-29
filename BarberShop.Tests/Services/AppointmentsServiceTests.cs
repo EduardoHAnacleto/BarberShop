@@ -288,6 +288,32 @@ public class AppointmentsServiceTests
         _uow.Verify(u => u.SaveAsync(), Times.Once);
     }
 
+    [Fact]
+    public async Task Create_IgnoresTheStatusInTheBody_AndStoresScheduled()
+    {
+        // POST /api/appointments is anonymous. The status used to be mapped
+        // from the body, so a caller could book an appointment that was
+        // already Completed — revenue, a loyalty visit and a review, for
+        // something that never happened.
+        var dto = MakeRequestDTO(Status.Completed);
+        _appointmentRepo
+            .Setup(r => r.AddAsync(
+                It.IsAny<Appointment>(),
+                It.IsAny<System.Linq.Expressions.Expression<Func<Appointment, object>>[]>()))
+            .ReturnsAsync((Appointment a,
+                System.Linq.Expressions.Expression<Func<Appointment, object>>[] _) => a);
+
+        var result = await _sut.Create(dto);
+
+        result.Success.Should().BeTrue();
+        result.Data!.Status.Should().Be(Status.Scheduled);
+        _appointmentRepo.Verify(r =>
+            r.AddAsync(
+                It.Is<Appointment>(a => a.Status == Status.Scheduled && a.CompletedAt == null),
+                It.IsAny<System.Linq.Expressions.Expression<Func<Appointment, object>>[]>()),
+            Times.Once);
+    }
+
     // =========================
     // CREATE — CONFLICT VALIDATION
     // =========================
@@ -626,7 +652,7 @@ public class AppointmentsServiceTests
             .ReturnsAsync(entity);
 
         // Act
-        var result = await _sut.Update(1, dto);
+        var result = await _sut.Update(1, dto, canChangeStatus: true);
 
         // Assert
         result.Success.Should().BeTrue();
@@ -643,6 +669,29 @@ public class AppointmentsServiceTests
     }
 
     [Fact]
+    public async Task Update_WhenTheCallerMayNotChangeStatus_KeepsTheStoredStatus()
+    {
+        // A customer rescheduling their own booking through PUT, with a body
+        // that also claims it is Completed. The new time is applied; the
+        // status is not.
+        var entity = MakeAppointment(1, Status.Scheduled, DateTime.Parse("2026-07-10T14:00:00"));
+        _appointmentRepo
+            .Setup(r => r.GetByIdAsync(
+                1,
+                It.IsAny<System.Linq.Expressions.Expression<Func<Appointment, object>>[]>()))
+            .ReturnsAsync(entity);
+        var dto = MakeRequestDTO(Status.Completed, DateTime.Parse("2026-07-11T10:00:00"));
+
+        var result = await _sut.Update(1, dto, canChangeStatus: false);
+
+        result.Success.Should().BeTrue();
+        entity.Status.Should().Be(Status.Scheduled);
+        entity.CompletedAt.Should().BeNull();
+        entity.ScheduledFor.Should().Be(DateTime.Parse("2026-07-11T10:00:00"));
+        result.Data!.Status.Should().Be(Status.Scheduled);
+    }
+
+    [Fact]
     public async Task Update_RescheduleIntoOccupiedSlot_Fails()
     {
         // Arrange — appointment #1 being moved onto #99's slot at 14:00.
@@ -656,7 +705,7 @@ public class AppointmentsServiceTests
         var dto = MakeRequestDTO(scheduledFor: DateTime.Parse("2026-07-10T14:00:00"));
 
         // Act
-        var result = await _sut.Update(1, dto);
+        var result = await _sut.Update(1, dto, canChangeStatus: true);
 
         // Assert
         result.Success.Should().BeFalse();
@@ -683,7 +732,7 @@ public class AppointmentsServiceTests
         var dto = MakeRequestDTO(scheduledFor: DateTime.Parse("2026-07-10T14:00:00"));
 
         // Act
-        var result = await _sut.Update(50, dto);
+        var result = await _sut.Update(50, dto, canChangeStatus: true);
 
         // Assert
         result.Success.Should().BeTrue();
@@ -705,7 +754,7 @@ public class AppointmentsServiceTests
             .ReturnsAsync(entity);
 
         // Act
-        await _sut.Update(1, dto);
+        await _sut.Update(1, dto, canChangeStatus: true);
 
         // Assert
         entity.CompletedAt.Should().NotBeNull();
@@ -728,7 +777,7 @@ public class AppointmentsServiceTests
             .ReturnsAsync(entity);
 
         // Act
-        await _sut.Update(1, dto);
+        await _sut.Update(1, dto, canChangeStatus: true);
 
         // Assert
         entity.CompletedAt.Should().Be(completedAt);
@@ -745,7 +794,7 @@ public class AppointmentsServiceTests
             .ReturnsAsync((Appointment?)null);
 
         // Act
-        var result = await _sut.Update(99, MakeRequestDTO());
+        var result = await _sut.Update(99, MakeRequestDTO(), canChangeStatus: true);
 
         // Assert
         result.Success.Should().BeTrue();
@@ -1276,7 +1325,7 @@ public class AppointmentsServiceTests
             .ReturnsAsync(existing);
 
         var dto = MakeRequestDTO(scheduledFor: _now.AddHours(-2));
-        var result = await _sut.Update(1, dto);
+        var result = await _sut.Update(1, dto, canChangeStatus: true);
 
         result.Success.Should().BeFalse();
         result.Error.Should().Contain("already passed");
@@ -1296,7 +1345,7 @@ public class AppointmentsServiceTests
         var dto = MakeRequestDTO(scheduledFor: past);
         dto.Status = Status.Completed;
 
-        var result = await _sut.Update(1, dto);
+        var result = await _sut.Update(1, dto, canChangeStatus: true);
 
         result.Success.Should().BeTrue();
     }

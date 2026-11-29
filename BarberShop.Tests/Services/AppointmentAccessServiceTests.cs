@@ -68,6 +68,53 @@ public class AppointmentAccessServiceTests
     }
 
     [Fact]
+    public async Task Admin_CanChangeTheStatusOfAnyAppointment()
+        => (await _sut.CanChangeStatusAsync(999, isAdmin: true, appointmentId: 50))
+            .Should().BeTrue();
+
+    // =========================
+    // CHANGE STATUS — ASSIGNED WORKER ONLY
+    // =========================
+
+    [Fact]
+    public async Task AssignedWorker_CanChangeStatus()
+    {
+        SetupWorker(20, workerId: 5);
+        SetupAppointment(50, customerId: 1, workerId: 5);
+
+        (await _sut.CanChangeStatusAsync(20, isAdmin: false, appointmentId: 50))
+            .Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task AnotherWorker_CannotChangeStatus()
+    {
+        SetupWorker(20, workerId: 5);
+        SetupAppointment(50, customerId: 1, workerId: 6);
+
+        (await _sut.CanChangeStatusAsync(20, isAdmin: false, appointmentId: 50))
+            .Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task OwningCustomer_CannotChangeStatus()
+    {
+        // Owning the booking lets a client reschedule or cancel it
+        // (CanMutateAsync), not mark it Completed.
+        SetupClient(10, customerId: 1);
+        SetupAppointment(50, customerId: 1, workerId: 5);
+
+        (await _sut.CanMutateAsync(10, isAdmin: false, new[] { 50 })).Should().BeTrue();
+        (await _sut.CanChangeStatusAsync(10, isAdmin: false, appointmentId: 50))
+            .Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task UnknownUser_CannotChangeStatus()
+        => (await _sut.CanChangeStatusAsync(404, isAdmin: false, appointmentId: 50))
+            .Should().BeFalse();
+
+    [Fact]
     public async Task Admin_CanViewAnyWorker()
         => (await _sut.CanViewWorkerAsync(999, isAdmin: true, workerId: 5))
             .Should().BeTrue();

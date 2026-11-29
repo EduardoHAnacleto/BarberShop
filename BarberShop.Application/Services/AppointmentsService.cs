@@ -246,6 +246,14 @@ public class AppointmentsService : BaseService, IAppointmentsService
         var entity = _mapper.Map<Appointment>(dto);
         entity.ServicePrice = service.Price;
 
+        // A new booking is always Scheduled, whatever the body says. This
+        // endpoint is anonymous, and the status used to be mapped straight
+        // from the request, so anyone could create a booking that was already
+        // Completed — counted as revenue and as a loyalty visit, and open to
+        // a review — without the appointment ever happening. Neither the
+        // booking page nor the admin create form sends anything else.
+        entity.Status = Status.Scheduled;
+
         try
         {
             await _uow.Appointments.AddAsync(entity);
@@ -439,7 +447,8 @@ public class AppointmentsService : BaseService, IAppointmentsService
     // =========================
     // UPDATE
     // =========================
-    public async Task<Result<AppointmentResponseDTO>> Update(int id, AppointmentRequestDTO dto)
+    public async Task<Result<AppointmentResponseDTO>> Update(
+        int id, AppointmentRequestDTO dto, bool canChangeStatus)
     {
         using var span = _activitySource.StartActivity("UpdateAppointment");
         span?.SetTag("appointment.id", id);
@@ -487,6 +496,20 @@ public class AppointmentsService : BaseService, IAppointmentsService
         var previousServiceId = entity.ServiceId;
         _mapper.Map(dto, entity);
 
+        // The owning customer may PUT their booking too — /my reschedules
+        // through this endpoint — so the status in the body is only honoured
+        // for an admin or the assigned worker. For anyone else the stored one
+        // stands, which is also what the client portal always sends back.
+        // Ignored rather than refused so a reschedule built from a slightly
+        // stale copy of the booking still goes through.
+        if (!canChangeStatus && entity.Status != previousStatus)
+        {
+            _logger.LogWarning(
+                "Appointment {AppointmentId} update kept status {Status} — the caller asked for {Requested} but may not change it",
+                id, previousStatus, dto.Status);
+            entity.Status = previousStatus;
+        }
+
         // Moved to a different service, so a different thing is being sold and
         // the stored price no longer describes it. Left alone otherwise: an
         // admin editing a status or a time must not silently reprice a booking
@@ -505,7 +528,7 @@ public class AppointmentsService : BaseService, IAppointmentsService
             entity.ServicePrice = newService.Price;
         }
 
-        if (dto.Status == Status.Completed && entity.CompletedAt == null)
+        if (entity.Status == Status.Completed && entity.CompletedAt == null)
             entity.CompletedAt = DateTime.UtcNow;
 
         _uow.Appointments.Update(entity);
@@ -520,7 +543,7 @@ public class AppointmentsService : BaseService, IAppointmentsService
 
         _logger.LogInformation(
             "Appointment {AppointmentId} updated from {PreviousStatus} to {NewStatus} in {ElapsedMs}ms",
-            id, previousStatus, dto.Status, stopwatch.Elapsed.TotalMilliseconds);
+            id, previousStatus, entity.Status, stopwatch.Elapsed.TotalMilliseconds);
 
         return Result<AppointmentResponseDTO>.Ok(_mapper.Map<AppointmentResponseDTO>(entity));
     }

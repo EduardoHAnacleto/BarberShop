@@ -12,7 +12,12 @@ public interface IAppointmentsService
 
     Task<Result<AppointmentResponseDTO>> Create(AppointmentRequestDTO dto);
     Task<Result<RecurringAppointmentResultDTO>> CreateRecurring(RecurringAppointmentRequestDTO dto);
-    Task<Result<AppointmentResponseDTO>> Update(int id, AppointmentRequestDTO dto);
+    /// <param name="canChangeStatus">
+    /// False keeps the stored status whatever the body says. The controller
+    /// passes IAppointmentAccessService.CanChangeStatusAsync: a customer may
+    /// PUT their own booking to reschedule it, but not to mark it Completed.
+    /// </param>
+    Task<Result<AppointmentResponseDTO>> Update(int id, AppointmentRequestDTO dto, bool canChangeStatus);
     Task<Result<AppointmentResponseDTO>> ChangeStatus(int id, Status status);
     Task<Result<AppointmentResponseDTO>> Delete(int id);
 

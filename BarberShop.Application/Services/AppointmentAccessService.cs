@@ -55,4 +55,20 @@ public class AppointmentAccessService : IAppointmentAccessService
 
         return true;
     }
+
+    public async Task<bool> CanChangeStatusAsync(int callerUserId, bool isAdmin, int appointmentId)
+    {
+        if (isAdmin) return true;
+
+        // The status is the shop's record of what happened, and other things
+        // are built on it: Completed counts as revenue and as a loyalty visit,
+        // and is what makes an appointment reviewable. So it is the barber's
+        // to set, not the customer's — owning the booking as its customer
+        // lets you reschedule or cancel it, not declare it done.
+        var user = await _uow.Users.GetByIdAsync(callerUserId);
+        if (user?.WorkerId is not { } workerId) return false;
+
+        var appointment = await _uow.Appointments.GetByIdAsync(appointmentId);
+        return appointment?.WorkerId == workerId;
+    }
 }

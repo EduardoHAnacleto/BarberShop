@@ -112,7 +112,11 @@ public class AppointmentsController : ControllerBase
         if (!await _access.CanMutateAsync(CallerUserId, CallerIsAdmin, new[] { id }))
             return Forbid();
 
-        var result = await _service.Update(id, dto);
+        // Owning the booking is enough to reschedule it; changing its status
+        // takes an admin or the assigned worker. See CanChangeStatusAsync.
+        var canChangeStatus = await _access.CanChangeStatusAsync(CallerUserId, CallerIsAdmin, id);
+
+        var result = await _service.Update(id, dto, canChangeStatus);
 
         if (!result.Success)
             return BadRequest(result.Error);

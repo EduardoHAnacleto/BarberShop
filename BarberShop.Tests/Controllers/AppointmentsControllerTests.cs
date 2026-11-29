@@ -187,6 +187,42 @@ public class AppointmentsControllerTests
     }
 
     // =========================
+    // UPDATE
+    // =========================
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Update_PassesWhetherTheCallerMayChangeStatus(bool canChangeStatus)
+    {
+        SetCaller(10, "Client");
+        var dto = new AppointmentRequestDTO { WorkerId = 5, CustomerId = 1, ServiceId = 1 };
+        _access.Setup(a => a.CanMutateAsync(10, false, It.Is<IEnumerable<int>>(l => l.Single() == 50)))
+            .ReturnsAsync(true);
+        _access.Setup(a => a.CanChangeStatusAsync(10, false, 50)).ReturnsAsync(canChangeStatus);
+        _service.Setup(s => s.Update(50, dto, canChangeStatus))
+            .ReturnsAsync(Result<AppointmentResponseDTO>.Ok(new AppointmentResponseDTO { Id = 50 }));
+
+        var result = await _sut.Update(50, dto);
+
+        result.Should().BeOfType<OkObjectResult>();
+        _service.Verify(s => s.Update(50, dto, canChangeStatus), Times.Once);
+    }
+
+    [Fact]
+    public async Task Update_WhenNotOwner_ReturnsForbidAndDoesNotUpdate()
+    {
+        SetCaller(10, "Client");
+        _access.Setup(a => a.CanMutateAsync(10, false, It.Is<IEnumerable<int>>(l => l.Single() == 50)))
+            .ReturnsAsync(false);
+
+        var result = await _sut.Update(50, new AppointmentRequestDTO());
+
+        result.Should().BeOfType<ForbidResult>();
+        _service.Verify(s => s.Update(It.IsAny<int>(), It.IsAny<AppointmentRequestDTO>(), It.IsAny<bool>()), Times.Never);
+    }
+
+    // =========================
     // CREATE RECURRING
     // =========================
 
