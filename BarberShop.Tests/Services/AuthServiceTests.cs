@@ -595,6 +595,43 @@ public class AuthServiceTests
     }
 
     [Fact]
+    public async Task UnlockUserAsync_InvalidatesTheCachedUsersList()
+    {
+        // The admin page refetches the cached list after unlocking; a stale
+        // entry kept showing the account as locked.
+        var user = MakeUser(failedAttempts: 5, lockoutEnd: DateTime.UtcNow.AddMinutes(10));
+        _userRepo
+            .Setup(r => r.GetByIdAsync(
+                1,
+                It.IsAny<System.Linq.Expressions.Expression<Func<User, object>>[]>()))
+            .ReturnsAsync(user);
+
+        await _sut.UnlockUserAsync(1);
+
+        _redis.Verify(r => r.InvalidateByPrefixAsync("users"), Times.Once);
+    }
+
+    [Fact]
+    public async Task UnlockUserAsync_WhenRedisFails_StillReportsTheUnlock()
+    {
+        // The unlock is committed before the cache is touched.
+        var user = MakeUser(failedAttempts: 5, lockoutEnd: DateTime.UtcNow.AddMinutes(10));
+        _userRepo
+            .Setup(r => r.GetByIdAsync(
+                1,
+                It.IsAny<System.Linq.Expressions.Expression<Func<User, object>>[]>()))
+            .ReturnsAsync(user);
+        _redis.Setup(r => r.InvalidateByPrefixAsync(It.IsAny<string>()))
+            .ThrowsAsync(new StackExchange.Redis.RedisConnectionException(
+                StackExchange.Redis.ConnectionFailureType.UnableToConnect, "redis is down"));
+
+        var result = await _sut.UnlockUserAsync(1);
+
+        result.Success.Should().BeTrue();
+        result.Data.Should().BeTrue();
+    }
+
+    [Fact]
     public async Task UnlockUserAsync_WhenUserNotFound_ReturnsFalse()
     {
         // Arrange

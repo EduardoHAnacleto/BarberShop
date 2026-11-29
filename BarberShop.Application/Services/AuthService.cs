@@ -436,12 +436,20 @@ public class AuthService : IAuthService
     /// Best-effort, because it runs after the commit. Redis being briefly
     /// unreachable used to surface as "Registration failed. Please try
     /// again." for an account that had in fact been created, and the retry
-    /// then answered "This email is already registered." A stale list
-    /// corrects itself when the entry expires; a false failure does not.
+    /// then answered "This email is already registered."
     /// </summary>
-    private async Task InvalidateSignupCachesAsync()
+    private Task InvalidateSignupCachesAsync() => InvalidateAfterCommitAsync("users", "customers");
+
+    /// <summary>
+    /// Drops cached lists after a write that has already been committed,
+    /// without letting a cache failure report the write itself as failed. A
+    /// stale list corrects itself when its entry expires; a false failure
+    /// does not — the caller retries something that already happened. Each
+    /// prefix is attempted even if an earlier one throws.
+    /// </summary>
+    private async Task InvalidateAfterCommitAsync(params string[] prefixes)
     {
-        foreach (var prefix in new[] { "users", "customers" })
+        foreach (var prefix in prefixes)
         {
             try
             {
@@ -450,7 +458,7 @@ public class AuthService : IAuthService
             catch (Exception ex)
             {
                 _logger.LogWarning(ex,
-                    "Could not invalidate the cached {Prefix} list after a signup; it stays stale until it expires",
+                    "Could not invalidate the cached {Prefix} list after a committed write; it stays stale until it expires",
                     prefix);
             }
         }
@@ -640,6 +648,14 @@ public class AuthService : IAuthService
 
         _uow.Users.Update(user);
         await _uow.SaveAsync();
+
+        // The admin users page refetches its list after "Remove lockout",
+        // and that list is cached. Without this it came back with the old
+        // lockoutEnd, so the account still read as locked — and the button
+        // was still there — although the login endpoint already let it in.
+        // The lockout transitions in LoginAsync invalidate for the same
+        // reason; this was the one write to lockout state that did not.
+        await InvalidateAfterCommitAsync("users");
 
         _accountsUnlocked.Add(1);
 
