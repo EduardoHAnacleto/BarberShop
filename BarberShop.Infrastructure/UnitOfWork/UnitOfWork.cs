@@ -2,7 +2,6 @@
 using BarberShop.Application.Interfaces;
 using BarberShop.Infrastructure.Data;
 using BarberShop.Infrastructure.Repositories;
-using Microsoft.EntityFrameworkCore;
 
 namespace BarberShop.Infrastructure.UnitOfWork;
 
@@ -69,32 +68,6 @@ public class UnitOfWork : IUnitOfWork
                 return true;
         }
         return false;
-    }
-
-    public async Task<T> ExecuteInTransactionAsync<T>(
-        Func<Task<T>> operation,
-        System.Data.IsolationLevel isolationLevel)
-    {
-        // The retrying execution strategy owns the transaction boundary; a
-        // transaction opened outside it throws "does not support
-        // user-initiated transactions".
-        var strategy = _context.Database.CreateExecutionStrategy();
-
-        return await strategy.ExecuteAsync(async () =>
-        {
-            await using var tx = await _context.Database.BeginTransactionAsync(isolationLevel);
-            try
-            {
-                var result = await operation();
-                await tx.CommitAsync();
-                return result;
-            }
-            catch
-            {
-                await tx.RollbackAsync();
-                throw;
-            }
-        });
     }
 
     public void Dispose() => _context.Dispose();
