@@ -221,6 +221,17 @@ builder.Services.AddValidatorsFromAssemblyContaining<LoginValidator>();
 // =========================
 var app = builder.Build();
 
+// Built now, not on the first booking. ShopClock refuses an unknown
+// Shop:TimeZone by throwing from its constructor — on purpose, since a wrong
+// clock silently shifts every availability result — but as a lazily created
+// singleton it threw on the first request that needed it, and
+// GlobalExceptionHandler maps InvalidOperationException to 409. So a typo in
+// the zone gave a container that started, passed /health, and answered every
+// booking and availability request with "conflicts with the current state".
+// Resolving it here turns that into a failed startup whose log names the
+// setting.
+app.Services.GetRequiredService<IShopClock>();
+
 // Lets the real client address through nginx (and Caddy, on a rented
 // instance) so the auth rate limiter and the logs see the visitor, not the
 // proxy. Which proxies are trusted, and why the whole chain is read, is in
