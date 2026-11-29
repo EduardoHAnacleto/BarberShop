@@ -314,6 +314,50 @@ public class AppointmentsServiceTests
             Times.Once);
     }
 
+    [Fact]
+    public async Task Create_StoresTheServicesCurrentPriceOnTheBooking()
+    {
+        // Revenue is summed from the booking's own price, so it must be
+        // copied at booking time; reading Service.Price later would rewrite
+        // history whenever the price list changes.
+        _appointmentRepo
+            .Setup(r => r.AddAsync(
+                It.IsAny<Appointment>(),
+                It.IsAny<System.Linq.Expressions.Expression<Func<Appointment, object>>[]>()))
+            .ReturnsAsync((Appointment a,
+                System.Linq.Expressions.Expression<Func<Appointment, object>>[] _) => a);
+
+        var result = await _sut.Create(MakeRequestDTO());
+
+        result.Success.Should().BeTrue();
+        _appointmentRepo.Verify(r =>
+            r.AddAsync(
+                It.Is<Appointment>(a => a.ServicePrice == 35m),
+                It.IsAny<System.Linq.Expressions.Expression<Func<Appointment, object>>[]>()),
+            Times.Once);
+    }
+
+    [Fact]
+    public async Task Create_WhenTheInsertLosesARace_ReturnsSlotNoLongerAvailable()
+    {
+        // The slot was free when read, but another request inserted the same
+        // worker and start time first and the unique key refused this one.
+        _appointmentRepo
+            .Setup(r => r.AddAsync(
+                It.IsAny<Appointment>(),
+                It.IsAny<System.Linq.Expressions.Expression<Func<Appointment, object>>[]>()))
+            .ReturnsAsync((Appointment a,
+                System.Linq.Expressions.Expression<Func<Appointment, object>>[] _) => a);
+        _uow.Setup(u => u.SaveAsync())
+            .ThrowsAsync(new ConcurrencyConflictException("duplicate key", new Exception("2601")));
+
+        var result = await _sut.Create(MakeRequestDTO());
+
+        result.Success.Should().BeFalse();
+        result.Error.Should().Be("This time slot is no longer available");
+        _notifications.Verify(n => n.PublishAsync(It.IsAny<string>(), It.IsAny<string>()), Times.Never);
+    }
+
     // =========================
     // CREATE — CONFLICT VALIDATION
     // =========================
@@ -447,6 +491,27 @@ public class AppointmentsServiceTests
                 It.IsAny<System.Linq.Expressions.Expression<Func<Appointment, object>>[]>()),
             Times.Exactly(3));
         _uow.Verify(u => u.SaveAsync(), Times.Once);
+    }
+
+    [Fact]
+    public async Task CreateRecurring_PricesEveryOccurrenceAtTodaysPrice()
+    {
+        var dto = MakeRecurringRequestDTO(repeatWeeks: 3);
+        _appointmentRepo
+            .Setup(r => r.AddAsync(
+                It.IsAny<Appointment>(),
+                It.IsAny<System.Linq.Expressions.Expression<Func<Appointment, object>>[]>()))
+            .ReturnsAsync((Appointment a,
+                System.Linq.Expressions.Expression<Func<Appointment, object>>[] _) => a);
+
+        var result = await _sut.CreateRecurring(dto);
+
+        result.Success.Should().BeTrue();
+        _appointmentRepo.Verify(r =>
+            r.AddAsync(
+                It.Is<Appointment>(a => a.ServicePrice == 35m && a.Status == Status.Scheduled),
+                It.IsAny<System.Linq.Expressions.Expression<Func<Appointment, object>>[]>()),
+            Times.Exactly(3));
     }
 
     [Fact]
@@ -689,6 +754,53 @@ public class AppointmentsServiceTests
         entity.CompletedAt.Should().BeNull();
         entity.ScheduledFor.Should().Be(DateTime.Parse("2026-07-11T10:00:00"));
         result.Data!.Status.Should().Be(Status.Scheduled);
+    }
+
+    [Fact]
+    public async Task Update_WhenTheServiceChanges_RepricesAtTheNewServicesPrice()
+    {
+        // A different thing is now being sold, so the stored price must
+        // describe it.
+        var entity = MakeAppointment(1, Status.Scheduled, DateTime.Parse("2026-07-10T14:00:00"));
+        entity.ServicePrice = 35m;
+        _appointmentRepo
+            .Setup(r => r.GetByIdAsync(
+                1,
+                It.IsAny<System.Linq.Expressions.Expression<Func<Appointment, object>>[]>()))
+            .ReturnsAsync(entity);
+        _serviceRepo
+            .Setup(r => r.GetByIdAsync(
+                2,
+                It.IsAny<System.Linq.Expressions.Expression<Func<Service, object>>[]>()))
+            .ReturnsAsync(new Service { Id = 2, Name = "Beard", Duration = 20, Price = 20 });
+        var dto = MakeRequestDTO(scheduledFor: entity.ScheduledFor);
+        dto.ServiceId = 2;
+
+        var result = await _sut.Update(1, dto, canChangeStatus: true);
+
+        result.Success.Should().BeTrue();
+        entity.ServiceId.Should().Be(2);
+        entity.ServicePrice.Should().Be(20m);
+    }
+
+    [Fact]
+    public async Task Update_WhenTheServiceIsUnchanged_KeepsTheAgreedPrice()
+    {
+        // The service's price went up after booking. Editing the time or the
+        // status must not silently charge the customer the new price.
+        var entity = MakeAppointment(1, Status.Scheduled, DateTime.Parse("2026-07-10T14:00:00"));
+        entity.ServicePrice = 30m;
+        _appointmentRepo
+            .Setup(r => r.GetByIdAsync(
+                1,
+                It.IsAny<System.Linq.Expressions.Expression<Func<Appointment, object>>[]>()))
+            .ReturnsAsync(entity);
+        var dto = MakeRequestDTO(Status.Completed, DateTime.Parse("2026-07-10T15:00:00"));
+
+        var result = await _sut.Update(1, dto, canChangeStatus: true);
+
+        result.Success.Should().BeTrue();
+        entity.ServicePrice.Should().Be(30m);
     }
 
     [Fact]
