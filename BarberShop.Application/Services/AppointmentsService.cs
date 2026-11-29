@@ -584,10 +584,16 @@ public class AppointmentsService : BaseService, IAppointmentsService
         // RunLockedAsync takes the keys in one fixed order, so a move from A
         // to B and one from B to A cannot each hold one and wait for the
         // other.
+        // Whether the save moved the booking to another service. Set by the
+        // attempt that commits; reset by each, since a retry starts over.
+        var serviceChanged = false;
+
         var outcome = await _uow.RunLockedAsync(
             [WorkerCalendarLock(lockedWorkerId), WorkerCalendarLock(targetWorkerId)],
             async () =>
             {
+                serviceChanged = false;
+
                 var entity = await _uow.Appointments.GetByIdAsync(id);
 
                 if (entity == null)
@@ -714,6 +720,8 @@ public class AppointmentsService : BaseService, IAppointmentsService
                 if (entity.Status == Status.Completed && entity.CompletedAt == null)
                     entity.CompletedAt = DateTime.UtcNow;
 
+                serviceChanged = newService is not null;
+
                 _uow.Appointments.Update(entity);
                 return Result<Appointment?>.Ok(entity);
             });
@@ -729,6 +737,13 @@ public class AppointmentsService : BaseService, IAppointmentsService
         }
 
         await InvalidateAndNotifyAsync("appointments", "AppointmentsChanged");
+
+        // A review names the service through the appointment it reviews, so
+        // moving a reviewed booking to another service changes the cached
+        // reviews too. Only then: every booking write invalidating the
+        // reviews would make each open reviews page refetch on every booking.
+        if (serviceChanged)
+            await InvalidateAndNotifyAsync("reviews", "ReviewsChanged");
 
         stopwatch.Stop();
 

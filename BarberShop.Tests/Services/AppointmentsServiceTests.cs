@@ -2292,4 +2292,52 @@ public class AppointmentsServiceTests
         result.Data.Should().NotBeNull();
         _notifications.Verify(n => n.PublishAsync("appointments", "AppointmentsChanged"), Times.Once);
     }
+
+    // =========================
+    // UPDATE — CACHED REVIEWS
+    // =========================
+    // A review names its service through the appointment it reviews, so the
+    // cached reviews change when a booking moves to another service — and
+    // only then.
+    [Fact]
+    public async Task Update_WhenTheServiceChanges_AlsoRefreshesTheCachedReviews()
+    {
+        var entity = MakeAppointment(1, Status.Completed, DateTime.Parse("2026-07-10T14:00:00"));
+        _appointmentRepo
+            .Setup(r => r.GetByIdAsync(
+                1,
+                It.IsAny<System.Linq.Expressions.Expression<Func<Appointment, object>>[]>()))
+            .ReturnsAsync(entity);
+        _serviceRepo
+            .Setup(r => r.GetByIdAsync(
+                2,
+                It.IsAny<System.Linq.Expressions.Expression<Func<Service, object>>[]>()))
+            .ReturnsAsync(new Service { Id = 2, Name = "Beard", Duration = 20, Price = 20 });
+        var dto = MakeRequestDTO(Status.Completed, entity.ScheduledFor);
+        dto.ServiceId = 2;
+
+        var result = await _sut.Update(1, dto, isStaff: true);
+
+        result.Success.Should().BeTrue();
+        _redis.Verify(r => r.InvalidateByPrefixAsync("reviews"), Times.Once);
+        _notifications.Verify(n => n.PublishAsync("reviews", "ReviewsChanged"), Times.Once);
+    }
+
+    [Fact]
+    public async Task Update_WhenTheServiceIsUnchanged_LeavesTheCachedReviewsAlone()
+    {
+        var entity = MakeAppointment(1, Status.Scheduled, DateTime.Parse("2026-07-10T14:00:00"));
+        _appointmentRepo
+            .Setup(r => r.GetByIdAsync(
+                1,
+                It.IsAny<System.Linq.Expressions.Expression<Func<Appointment, object>>[]>()))
+            .ReturnsAsync(entity);
+
+        var result = await _sut.Update(1, MakeRequestDTO(Status.Completed, entity.ScheduledFor), isStaff: true);
+
+        result.Success.Should().BeTrue();
+        _redis.Verify(r => r.InvalidateByPrefixAsync("appointments"), Times.Once);
+        _redis.Verify(r => r.InvalidateByPrefixAsync("reviews"), Times.Never);
+        _notifications.Verify(n => n.PublishAsync("reviews", It.IsAny<string>()), Times.Never);
+    }
 }

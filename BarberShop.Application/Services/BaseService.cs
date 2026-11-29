@@ -66,19 +66,59 @@ public abstract class BaseService
         return data;
     }
 
+    // The cached lists that show another entity's data, by the prefix whose
+    // writes change that data. A write that invalidated only its own prefix
+    // left these serving the old values for up to ten minutes: rename a
+    // customer, a barber or a service and the appointments list went on
+    // showing the old name, with no event to make an open page refetch.
+    //
+    // Read off the response DTOs. Keep it in step with MappingProfile: a
+    // cached DTO that starts carrying another entity's field belongs here.
+    //   AppointmentResponseDTO: CustomerName, WorkerName, ServiceName.
+    //   ReviewResponseDTO: CustomerName, WorkerName, and ServiceName through
+    //     the reviewed appointment (see AppointmentsService.Update for the
+    //     one appointment write that changes it).
+    //   WorkerDTO: ProvidedServices, every field of each ServiceDTO.
+    // The users and customers lists carry only their own columns and ids.
+    private static readonly IReadOnlyDictionary<string, string[]> AlsoShownIn =
+        new Dictionary<string, string[]>
+        {
+            ["customers"] = ["appointments", "reviews"],
+            ["workers"] = ["appointments", "reviews"],
+            ["services"] = ["appointments", "reviews", "workers"],
+        };
+
+    // The event each of those prefixes' pages listen for.
+    private static readonly IReadOnlyDictionary<string, string> ChangeEventOf =
+        new Dictionary<string, string>
+        {
+            ["appointments"] = "AppointmentsChanged",
+            ["reviews"] = "ReviewsChanged",
+            ["workers"] = "WorkersChanged",
+        };
+
+    // Invalidates cachePrefix and every cached list that shows its data (see
+    // AlsoShownIn), then publishes each one's change event so the pages that
+    // show them refetch.
+    //
     // Runs after the write is committed, so it is best-effort: a Redis or
     // SignalR failure is logged and the request still succeeds, because the
     // data is saved and saying otherwise sends the client to redo a write
     // that already happened. See AfterCommit. It used to let either failure
     // escape as a 500.
     //
-    // Invalidates before it publishes: the refetch the event sets off must
-    // already find the new version. The event is published even when the
-    // invalidation failed — the open pages then refetch a list that is still
-    // cached, which is no worse than not refetching at all.
+    // Every invalidation comes before any publish: the refetch an event sets
+    // off must already find the new version. The events are published even
+    // when an invalidation failed — the open pages then refetch a list that
+    // is still cached, which is no worse than not refetching at all.
     protected async Task InvalidateAndNotifyAsync(string cachePrefix, string eventName)
     {
-        await AfterCommit.InvalidateAsync(_redis, _afterCommitLogger, [cachePrefix]);
-        await AfterCommit.NotifyAsync(_notifications, _afterCommitLogger, [(cachePrefix, eventName)]);
+        var changes = new List<(string Prefix, string EventName)> { (cachePrefix, eventName) };
+
+        if (AlsoShownIn.TryGetValue(cachePrefix, out var shownIn))
+            changes.AddRange(shownIn.Select(prefix => (prefix, ChangeEventOf[prefix])));
+
+        await AfterCommit.InvalidateAsync(_redis, _afterCommitLogger, changes.Select(c => c.Prefix));
+        await AfterCommit.NotifyAsync(_notifications, _afterCommitLogger, changes);
     }
 }
