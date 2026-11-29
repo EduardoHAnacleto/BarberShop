@@ -677,6 +677,12 @@ public class AppointmentsService : BaseService, IAppointmentsService
                 if (isStaff)
                 {
                     _mapper.Map(dto, entity);
+
+                    // Put back on the calendar, so it has not ended: the
+                    // earlier ending's date goes, as in ChangeStatus, and a
+                    // later completion records its own.
+                    if (reactivates)
+                        entity.CompletedAt = null;
                 }
                 else
                 {
@@ -780,6 +786,15 @@ public class AppointmentsService : BaseService, IAppointmentsService
 
         void Apply(Appointment target)
         {
+            // CompletedAt is when the booking ended, by completion,
+            // cancellation or deletion. One put back on the calendar has not
+            // ended, so the date goes. It used to stay, and since a
+            // completion only stamps an empty CompletedAt, completing the
+            // booking later kept the date of the earlier ending — a visit
+            // finished today was recorded on the day it had been cancelled.
+            if (!IsActive(target.Status) && IsActive(status))
+                target.CompletedAt = null;
+
             target.Status = status;
 
             if (status == Status.Completed && target.CompletedAt == null)

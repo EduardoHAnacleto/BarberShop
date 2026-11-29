@@ -2340,4 +2340,88 @@ public class AppointmentsServiceTests
         _redis.Verify(r => r.InvalidateByPrefixAsync("reviews"), Times.Never);
         _notifications.Verify(n => n.PublishAsync("reviews", It.IsAny<string>()), Times.Never);
     }
+
+    // =========================
+    // COMPLETEDAT ON A BOOKING PUT BACK
+    // =========================
+    // CompletedAt records when a booking ended — completed, cancelled or
+    // deleted. Put back on the calendar, it has not ended, and the next
+    // completion must record its own date rather than keep the old one.
+    private static readonly DateTime EarlierEnding = new(2026, 06, 20, 9, 0, 0, DateTimeKind.Utc);
+
+    [Theory]
+    [InlineData(Status.Cancelled, Status.Scheduled)]
+    [InlineData(Status.Completed, Status.Scheduled)]
+    [InlineData(Status.Deleted, Status.Scheduled)]
+    [InlineData(Status.Cancelled, Status.OnGoing)]
+    public async Task ChangeStatus_PuttingABookingBack_ClearsCompletedAt(Status from, Status to)
+    {
+        var booking = Booking(1, "14:00", status: from);
+        booking.CompletedAt = EarlierEnding;
+        SetupAppointments(booking);
+
+        var result = await _sut.ChangeStatus(1, to);
+
+        result.Success.Should().BeTrue();
+        booking.CompletedAt.Should().BeNull();
+        result.Data!.CompletedAt.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task ChangeStatus_CompletingABookingThatWasPutBack_RecordsTheNewCompletionDate()
+    {
+        var booking = Booking(1, "14:00", status: Status.Cancelled);
+        booking.CompletedAt = EarlierEnding;
+        SetupAppointments(booking);
+
+        await _sut.ChangeStatus(1, Status.Scheduled);
+        await _sut.ChangeStatus(1, Status.Completed);
+
+        booking.CompletedAt.Should().BeCloseTo(DateTime.UtcNow, TimeSpan.FromSeconds(5));
+    }
+
+    [Fact]
+    public async Task ChangeStatus_BetweenTwoEndings_KeepsCompletedAt()
+    {
+        // Not put back on the calendar, so this is not the change this
+        // clears the date for.
+        var booking = Booking(1, "14:00", status: Status.Cancelled);
+        booking.CompletedAt = EarlierEnding;
+        SetupAppointments(booking);
+
+        await _sut.ChangeStatus(1, Status.Deleted);
+
+        booking.CompletedAt.Should().Be(EarlierEnding);
+    }
+
+    [Theory]
+    [InlineData(Status.Cancelled, Status.Scheduled)]
+    [InlineData(Status.Completed, Status.OnGoing)]
+    [InlineData(Status.Deleted, Status.Scheduled)]
+    public async Task Update_ByStaff_PuttingABookingBack_ClearsCompletedAt(Status from, Status to)
+    {
+        var booking = Booking(1, "14:00", status: from);
+        booking.CompletedAt = EarlierEnding;
+        SetupAppointments(booking);
+
+        var result = await _sut.Update(1, MakeRequestDTO(to, booking.ScheduledFor), isStaff: true);
+
+        result.Success.Should().BeTrue();
+        booking.Status.Should().Be(to);
+        booking.CompletedAt.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task Update_ByStaff_EditingABookingThatStaysCancelled_KeepsCompletedAt()
+    {
+        var booking = Booking(1, "14:00", status: Status.Cancelled);
+        booking.CompletedAt = EarlierEnding;
+        SetupAppointments(booking);
+        var dto = MakeRequestDTO(Status.Cancelled, booking.ScheduledFor);
+        dto.ExtraDetails = "Called to say sorry";
+
+        await _sut.Update(1, dto, isStaff: true);
+
+        booking.CompletedAt.Should().Be(EarlierEnding);
+    }
 }
