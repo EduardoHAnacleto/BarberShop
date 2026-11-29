@@ -1,4 +1,4 @@
-﻿﻿using AutoMapper;
+﻿using AutoMapper;
 using BarberShop.Application.DTOs;
 using BarberShop.Domain.Models;
 
@@ -39,7 +39,12 @@ namespace BarberShop.Application.Services
             // explicit Ids and EF tries to INSERT them, hitting IDENTITY_INSERT.
             CreateMap<WorkerDTO, Worker>()
                 .ForMember(dest => dest.Id, opt => opt.Ignore())
-                .ForMember(dest => dest.ProvidedServices, opt => opt.Ignore());
+                .ForMember(dest => dest.ProvidedServices, opt => opt.Ignore())
+                // Only when the body named it, null included (see
+                // WorkerDTO.DateOfBirth). A create that leaves it out stores
+                // none.
+                .ForMember(dest => dest.DateOfBirth,
+                    opt => opt.PreCondition(src => src.DateOfBirthGiven));
 
             // Appointment
             CreateMap<AppointmentRequestDTO, Appointment>()

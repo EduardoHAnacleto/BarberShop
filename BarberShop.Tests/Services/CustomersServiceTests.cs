@@ -350,6 +350,31 @@ public class CustomersServiceTests
     }
 
     [Fact]
+    public async Task Create_WithoutADateOfBirth_StoresNone()
+    {
+        // Customer defaulted to DateTime.MinValue, so every customer made
+        // without one (each booking through /book) was listed as born on
+        // Jan 01, 0001 and sorted as the oldest.
+        _customerRepo
+            .Setup(r => r.AddAsync(
+                It.IsAny<Customer>(),
+                It.IsAny<System.Linq.Expressions.Expression<Func<Customer, object>>[]>()))
+            .ReturnsAsync((Customer c,
+                System.Linq.Expressions.Expression<Func<Customer, object>>[] _) => c);
+
+        var result = await _sut.Create(FromJson(
+            """{ "name": "John Doe", "email": "john@email.com", "phoneNumber": "11999999999" }"""));
+
+        result.Success.Should().BeTrue();
+        result.Data!.DateOfBirth.Should().BeNull();
+        _customerRepo.Verify(r =>
+            r.AddAsync(
+                It.Is<Customer>(c => c.DateOfBirth == null),
+                It.IsAny<System.Linq.Expressions.Expression<Func<Customer, object>>[]>()),
+            Times.Once);
+    }
+
+    [Fact]
     public void AnswersCarryTheDateOfBirth_NotWhetherItWasGiven()
     {
         // CustomerDTO is also what the customer endpoints answer with.

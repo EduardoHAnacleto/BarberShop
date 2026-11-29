@@ -31,6 +31,6 @@ public class PublicWorkerDTO
         Name = worker.Name,
         Position = worker.Position,
         ProvidedServices = worker.ProvidedServices.ToList(),
-        ServicesId = worker.ServicesId.ToList(),
+        ServicesId = [],
     };
 }

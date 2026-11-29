@@ -106,6 +106,34 @@ public class SchemaScriptTests
 
     [Theory]
     [MemberData(nameof(SchemaScripts))]
+    public void DatesOfBirth_NeverGivenAreNull_NotYearOne(string path)
+    {
+        // Worker.DateOfBirth and Customer.DateOfBirth are nullable: a date of
+        // birth that was never given is NULL. The worker column was NOT NULL
+        // and Customer defaulted to DateTime.MinValue, so both were stored as
+        // 0001-01-01 and the admin listed them as born in year 1.
+        var script = Read(path.Split('/'));
+
+        var table = Regex.Match(script, @"(?s)CREATE TABLE \[dbo\]\.\[Workers\] \((.*?)\n\s*\);");
+        table.Success.Should().BeTrue();
+        table.Groups[1].Value.Should().MatchRegex(@"\[WorkerDateOfBirth\]\s+DATETIME2\s+NULL,");
+
+        // A database built before: the column is relaxed only while it is
+        // still NOT NULL, and the year-1 dates are cleared after that.
+        var alter = Regex.Match(script,
+            @"AND is_nullable = 0\)\s+BEGIN\s+ALTER TABLE \[dbo\]\.\[Workers\] ALTER COLUMN \[WorkerDateOfBirth\] DATETIME2 NULL;");
+        alter.Success.Should().BeTrue();
+        foreach (var (tableName, column) in new[] { ("Workers", "WorkerDateOfBirth"), ("Customers", "CustomerDateOfBirth") })
+        {
+            var clear = Regex.Match(script,
+                $@"UPDATE \[dbo\]\.\[{tableName}\] SET \[{column}\] = NULL\s+WHERE \[{column}\] = '{{1,2}}0001-01-01'{{1,2}};");
+            clear.Success.Should().BeTrue($"{path} clears the year-1 dates of {tableName}");
+            clear.Index.Should().BeGreaterThan(alter.Index, "the worker column must hold NULL before it is set to NULL");
+        }
+    }
+
+    [Theory]
+    [MemberData(nameof(SchemaScripts))]
     public void QuotedIdentifier_IsOnBeforeTheFilteredIndexIsCreated(string path)
     {
         // A filtered index cannot be created with QUOTED_IDENTIFIER off,

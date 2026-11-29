@@ -59,7 +59,7 @@ BEGIN
     CREATE TABLE [dbo].[Workers] (
         [WorkerId]          INT            NOT NULL IDENTITY(1,1),
         [WorkerName]        NVARCHAR(100)  NOT NULL,
-        [WorkerDateOfBirth] DATETIME2      NOT NULL,
+        [WorkerDateOfBirth] DATETIME2      NULL,
         [WorkerAddress]     NVARCHAR(200)  NOT NULL DEFAULT '',
         [WorkerPosition]    NVARCHAR(100)  NOT NULL DEFAULT '',
         [WorkerPhoneNumber] NVARCHAR(20)   NOT NULL DEFAULT '',
@@ -488,6 +488,36 @@ GO
 IF NOT EXISTS (SELECT * FROM sys.indexes WHERE name = 'IX_Appointments_Status')
     CREATE INDEX [IX_Appointments_Status]
         ON [dbo].[Appointments] ([AppointmentStatus]);
+GO
+
+-- ---------------------------------------------------------------------------
+-- A date of birth that was never given is NULL, not 0001-01-01.
+--
+-- Customer defaulted to DateTime.MinValue, and Worker's column could not be
+-- NULL, so a customer or a barber saved without a date of birth was stored as
+-- born on 0001-01-01. The admin listed them as born in year 1, sorted them as
+-- the oldest, and the CSV export carried the date. Every customer made by a
+-- booking through /book was one of them.
+--
+-- For a database that already has the tables: let the worker column hold
+-- NULL, then turn the year-1 dates of both into NULL. The UPDATE is a batch
+-- of its own after the ALTER, for the same compile-time reason as the price
+-- column above. Safe to run again: nothing is left to change the second time.
+-- ---------------------------------------------------------------------------
+IF EXISTS (
+    SELECT * FROM sys.columns
+    WHERE object_id = OBJECT_ID(N'[dbo].[Workers]')
+      AND name = 'WorkerDateOfBirth'
+      AND is_nullable = 0)
+BEGIN
+    ALTER TABLE [dbo].[Workers] ALTER COLUMN [WorkerDateOfBirth] DATETIME2 NULL;
+END
+GO
+
+UPDATE [dbo].[Workers] SET [WorkerDateOfBirth] = NULL
+WHERE [WorkerDateOfBirth] = '0001-01-01';
+UPDATE [dbo].[Customers] SET [CustomerDateOfBirth] = NULL
+WHERE [CustomerDateOfBirth] = '0001-01-01';
 GO
 
 -- =============================================
