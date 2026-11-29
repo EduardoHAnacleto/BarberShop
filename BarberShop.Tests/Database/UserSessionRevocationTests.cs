@@ -267,6 +267,25 @@ public sealed class UserSessionRevocationTests : IDisposable
     }
 
     [Fact]
+    public async Task AnEditThatLeavesUserRoleOut_KeepsTheAdminAndTheirSession()
+    {
+        // userRole used to be read as Client when the body left it out, so
+        // such a PUT demoted an admin — and, since a role change now ends
+        // the sessions, signed them out as well.
+        var (id, _) = await SeedUserAsync(UserRoles.Admin);
+        var token = await SignInAsync(id);
+        await TokenIsAcceptedAsync(id, token.Stamp);
+
+        var withoutUserRole = JsonSerializer.Deserialize<UserRequestDTO>(
+            $$"""{ "email": "{{Email}}", "passwordHash": "", "isActive": true }""",
+            new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
+        await AsAdminAsync(users => users.Update(id, withoutUserRole));
+
+        (await SignInAsync(id)).Role.Should().Be(nameof(UserRoles.Admin));
+        (await TokenIsAcceptedAsync(id, token.Stamp)).Should().BeTrue();
+    }
+
+    [Fact]
     public async Task ChangingOnlyTheLinkedRecords_KeepsTheTokenWorking()
     {
         // Not claims in the token: the checks read them from the row, so

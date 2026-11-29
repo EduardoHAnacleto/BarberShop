@@ -67,6 +67,13 @@ namespace BarberShop.Application.Services
                     opt.PreCondition(src => src.IsActive.HasValue);
                     opt.MapFrom(src => src.IsActive!.Value);
                 })
+                // The same for the role: omitted keeps it, where the old
+                // plain enum wrote its default, Client, over an admin.
+                .ForMember(dest => dest.UserRole, opt =>
+                {
+                    opt.PreCondition(src => src.UserRole.HasValue);
+                    opt.MapFrom(src => src.UserRole!.Value);
+                })
                 .ForMember(dest => dest.PasswordHash, opt =>
                 {
                     // The admin edit form sends an empty PasswordHash to mean

@@ -9,7 +9,13 @@ public class UserRequestDTO
     public int? WorkerId { get; set; }
     public string Email { get; set; } = null!;
     public string PasswordHash { get; set; } = null!;
-    public UserRoles UserRole { get; set; }
+
+    // Null when the body leaves it out, and an update then keeps the role
+    // the user has. It used to be the plain enum, so an omitted role was its
+    // default, Client: a PUT that did not mention it demoted whoever it
+    // edited. A create that leaves it out makes a client (see
+    // UsersService.Create).
+    public UserRoles? UserRole { get; set; }
 
     // Null when the body leaves it out, and an update then keeps the account
     // as it is. It used to be a bool that defaulted to true, so a PUT that

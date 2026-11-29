@@ -674,6 +674,58 @@ public class UsersServiceTests
         result.Data!.IsActive.Should().BeFalse();
     }
 
+    // =========================
+    // AN OMITTED userRole
+    // =========================
+    // UserRequestDTO.UserRole was the plain enum, so a PUT that left it out
+    // was read as its default, Client, and demoted whoever it edited. It is
+    // now null when omitted: an update keeps the role, a create makes a
+    // client.
+
+    [Theory]
+    [InlineData(UserRoles.Admin)]
+    [InlineData(UserRoles.User)]
+    [InlineData(UserRoles.Client)]
+    public async Task Update_WhenUserRoleIsOmitted_KeepsTheRoleAndTheSessions(UserRoles role)
+    {
+        var existing = MakeUser(1);
+        existing.UserRole = role;
+        var stamp = existing.SecurityStamp;
+        SetupUser(existing);
+
+        await _sut.Update(1, FromJson(
+            """{ "email": "john@barbershop.com", "passwordHash": "", "isActive": true }"""));
+
+        existing.UserRole.Should().Be(role);
+        existing.SecurityStamp.Should().Be(stamp);
+        _stamps.Verify(s => s.InvalidateCacheAsync(It.IsAny<int>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task Create_WhenUserRoleIsOmitted_CreatesAClient()
+    {
+        // The least access: a body that forgets the role never makes staff.
+        var added = RecordAddedUsers();
+
+        var result = await _sut.Create(FromJson(
+            """{ "email": "new@barbershop.com", "passwordHash": "password123" }"""));
+
+        result.Success.Should().BeTrue();
+        added.Should().ContainSingle().Which.UserRole.Should().Be(UserRoles.Client);
+        result.Data!.UserRole.Should().Be(UserRoles.Client);
+    }
+
+    [Fact]
+    public async Task Create_WhenUserRoleIsGiven_UsesIt()
+    {
+        var added = RecordAddedUsers();
+
+        await _sut.Create(FromJson(
+            """{ "email": "new@barbershop.com", "passwordHash": "password123", "userRole": 3 }"""));
+
+        added.Should().ContainSingle().Which.UserRole.Should().Be(UserRoles.Admin);
+    }
+
     [Fact]
     public async Task Update_WhenUserNotFound_ReturnsSuccessWithNullData()
     {

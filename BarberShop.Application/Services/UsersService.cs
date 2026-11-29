@@ -2,6 +2,7 @@ using AutoMapper;
 using BarberShop.Application.Common;
 using BarberShop.Application.DTOs;
 using BarberShop.Application.Interfaces;
+using BarberShop.Domain.Enums;
 using BarberShop.Domain.Models;
 using Microsoft.Extensions.Logging;
 using System.Diagnostics;
@@ -138,15 +139,23 @@ public class UsersService : BaseService, IUsersService
     // =========================
     public async Task<Result<UserResponseDTO>> Create(UserRequestDTO dto)
     {
+        // An account created without a role is a client, the role with the
+        // least access: a body that forgets the field must never come out as
+        // staff or an admin. It is what create has always done (an omitted
+        // role was the enum's default, Client) and what the admin users form
+        // starts from; it always sends the role it shows. Registration does
+        // not come through here: AuthService makes its users clients itself.
+        var role = dto.UserRole ?? UserRoles.Client;
+
         using var span = _activitySource.StartActivity("CreateUser");
         span?.SetTag("user.email", dto.Email);
-        span?.SetTag("user.role", dto.UserRole.ToString());
+        span?.SetTag("user.role", role.ToString());
 
         var stopwatch = Stopwatch.StartNew();
 
         _logger.LogInformation(
             "Creating user with email {Email} and role {Role}",
-            dto.Email, dto.UserRole);
+            dto.Email, role);
 
         if (string.IsNullOrWhiteSpace(dto.Email))
         {
@@ -185,6 +194,7 @@ public class UsersService : BaseService, IUsersService
         // for. One nobody can sign in to is a deliberate choice, made by
         // sending isActive: false.
         user.IsActive = dto.IsActive ?? true;
+        user.UserRole = role;
 
         await _uow.Users.AddAsync(user);
         await _uow.SaveAsync();
@@ -194,7 +204,7 @@ public class UsersService : BaseService, IUsersService
 
         span?.SetTag("user.id", user.Id);
         _usersCreated.Add(1,
-            new TagList { { "role", dto.UserRole.ToString() } });
+            new TagList { { "role", role.ToString() } });
         _operationDuration.Record(
             stopwatch.Elapsed.TotalMilliseconds,
             new TagList { { "operation", "create" } });
@@ -274,8 +284,11 @@ public class UsersService : BaseService, IUsersService
         // request already acts on the new link, and a token from before has
         // nothing stale to offer. Rotating for them would only sign the user
         // out each time an admin links their account to a customer record.
+        //
+        // An omitted role (null) keeps the one the user has, so it is not a
+        // change.
         var previousRole = user.UserRole;
-        var roleChanged = previousRole != dto.UserRole;
+        var roleChanged = dto.UserRole is { } requestedRole && requestedRole != previousRole;
 
         var revokeTokens = emailChanged || passwordChanged || deactivated || roleChanged;
 
