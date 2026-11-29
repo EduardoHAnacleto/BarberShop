@@ -104,7 +104,17 @@ namespace BarberShop.Application.Services
             // Service and Customer above, so it needs the same key guard.
             CreateMap<BusinessSchedule, BusinessScheduleDTO>()
                 .ReverseMap()
-                .ForMember(dest => dest.Id, opt => opt.Ignore());
+                .ForMember(dest => dest.Id, opt => opt.Ignore())
+                // Nor the day, which is what the row is: there is one per
+                // day of the week, under a unique index, and the route's id
+                // names it. Mapped from the body, a PUT that left dayOfWeek
+                // out turned the row into Sunday's (the enum's default), and
+                // one naming another day moved the row onto that day — a 409
+                // from the unique index, or, with that day's row gone, a week
+                // with two Sundays and no Monday. The admin schedule page
+                // sends each row's own day, so ignoring it changes nothing
+                // there.
+                .ForMember(dest => dest.DayOfWeek, opt => opt.Ignore());
 
             // WorkerSchedule
             CreateMap<WorkerSchedule, WorkerScheduleDTO>()
