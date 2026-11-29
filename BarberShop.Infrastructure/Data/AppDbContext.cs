@@ -180,10 +180,13 @@ public class AppDbContext : DbContext
             // — 60 minutes at 10:00 and 30 at 10:30 — which no index can
             // express.
             //
-            // This index catches what bypasses the lock: a write path that
-            // does not take it, or a hand-written UPDATE. Filtered to the live
-            // statuses (0 Scheduled, 1 OnGoing) so a cancelled or deleted
-            // booking releases the slot.
+            // This index catches what bypasses the lock. Every write in
+            // AppointmentsService that puts a booking on a calendar takes it
+            // — a booking, a recurring series, a reschedule, a delay, a
+            // status change that reactivates a cancelled booking — so what is
+            // left is a hand-written UPDATE, or a write path added later that
+            // forgets to. Filtered to the live statuses (0 Scheduled,
+            // 1 OnGoing) so a cancelled or deleted booking releases the slot.
             //
             // Neither is a serializable transaction around the check and the
             // insert, which was tried first: its range locks were wide enough

@@ -217,8 +217,9 @@ public class AppointmentsService : BaseService, IAppointmentsService
         //
         // The lock closes that race. Every booking write that puts an
         // appointment on a worker's calendar here — this one, a recurring
-        // series, a reschedule, a delay — first takes an exclusive lock on
-        // that worker's calendar (WorkerCalendarLock) and holds it until its
+        // series, a reschedule, a delay, a status change that puts a
+        // cancelled booking back — first takes an exclusive lock on that
+        // worker's calendar (WorkerCalendarLock) and holds it until its
         // write is committed. A second request for the same worker waits, and
         // reads the calendar only once the first booking is in it, so a
         // 60-minute booking at 10:00 and a 30-minute one at 10:30 arriving
@@ -236,8 +237,8 @@ public class AppointmentsService : BaseService, IAppointmentsService
         // second request simply queues behind the first.
         //
         // The unique index on (WorkerId, ScheduledFor) over active bookings
-        // stays as the backstop for writers that do not take the lock (a
-        // status change that reactivates a booking, a hand-written SQL fix):
+        // stays as the backstop for writes that do not take the lock — a
+        // hand-written SQL fix, or a write path added later that forgets to:
         // two active bookings for the same worker at the same start time
         // still cannot both land. Infrastructure translates that duplicate-key
         // error into ConcurrencyConflictException, caught below.
@@ -753,13 +754,78 @@ public class AppointmentsService : BaseService, IAppointmentsService
             return Result<AppointmentResponseDTO>.Ok(null);
         }
 
-        entity.Status = status;
+        void Apply(Appointment target)
+        {
+            target.Status = status;
 
-        if (status == Status.Completed && entity.CompletedAt == null)
-            entity.CompletedAt = DateTime.UtcNow;
+            if (status == Status.Completed && target.CompletedAt == null)
+                target.CompletedAt = DateTime.UtcNow;
 
-        _uow.Appointments.Update(entity);
-        await _uow.SaveAsync();
+            _uow.Appointments.Update(target);
+        }
+
+        // Cancelled, completed or deleted, and made Scheduled or OnGoing
+        // again: the booking takes its slot back, and since it let go of it
+        // someone may have been booked into it — at the same start time,
+        // which the booking key refuses, or at 14:15 against a 14:00 booking,
+        // which it does not. That is a booking like any other, so it is
+        // checked like one, under the worker's lock (see Create). It used to
+        // be saved unchecked. Every other transition keeps or gives up a slot
+        // the booking already held, and needs neither.
+        if (!IsActive(entity.Status) && IsActive(status))
+        {
+            var lockedWorkerId = entity.WorkerId;
+
+            var outcome = await _uow.RunLockedAsync([WorkerCalendarLock(lockedWorkerId)], async () =>
+            {
+                // Everything read again under the lock: the read above only
+                // said which worker to lock.
+                var current = await _uow.Appointments.GetByIdAsync(id);
+
+                if (current == null)
+                    return Result<Appointment?>.Ok(null);
+
+                // Handed to another worker between the read above and the
+                // lock: a calendar this request does not hold. A conflict, as
+                // in Update.
+                if (current.WorkerId != lockedWorkerId)
+                    throw new ConcurrencyConflictException(
+                        $"Appointment {id} moved from worker {lockedWorkerId} to {current.WorkerId} while this status change waited for its lock.");
+
+                // Decided on what is stored now. If someone else put the
+                // booking back first, theirs was the check that claimed the
+                // slot, and this is an active-to-active change like any other.
+                if (!IsActive(current.Status) &&
+                    await HasConflictAsync(current.WorkerId, current.ServiceId, current.ScheduledFor, id))
+                {
+                    _logger.LogWarning(
+                        "Appointment {AppointmentId} status change to {Status} rejected — slot taken at {ScheduledFor}",
+                        id, status, current.ScheduledFor);
+                    return Result<Appointment?>.Fail("This time slot is no longer available");
+                }
+
+                Apply(current);
+                return Result<Appointment?>.Ok(current);
+            });
+
+            if (!outcome.Success)
+                return Result<AppointmentResponseDTO>.Fail(outcome.Error!);
+
+            if (outcome.Data is null)
+            {
+                // Read before the lock, gone by the time it was granted.
+                _logger.LogWarning("Appointment {AppointmentId} not found for status change", id);
+                return Result<AppointmentResponseDTO>.Ok(null!);
+            }
+
+            entity = outcome.Data;
+        }
+        else
+        {
+            Apply(entity);
+            await _uow.SaveAsync();
+        }
+
         await InvalidateAndNotifyAsync("appointments", "AppointmentsChanged");
 
         _logger.LogInformation(

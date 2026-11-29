@@ -937,6 +937,112 @@ public class AppointmentsServiceTests
     }
 
     // =========================
+    // CHANGE STATUS — PUTTING A BOOKING BACK ON THE CALENDAR
+    // =========================
+
+    [Theory]
+    [InlineData(Status.Cancelled, Status.Scheduled)]
+    [InlineData(Status.Completed, Status.Scheduled)]
+    [InlineData(Status.Deleted, Status.Scheduled)]
+    [InlineData(Status.Cancelled, Status.OnGoing)]
+    public async Task ChangeStatus_ReactivatingOntoATimeTakenSince_IsRefused(Status from, Status to)
+    {
+        // Let go of at 14:00, and a client has been booked at 14:15 since.
+        // Putting it back would give the barber two clients from 14:15 to
+        // 14:30, and the booking key, which only compares start times, would
+        // not stop it: the status change used to save it unchecked.
+        var booking = Booking(1, "14:00", status: from);
+        SetupAppointments(booking);
+        SetupCalendar(1, booking, Booking(99, "14:15"));
+
+        var result = await _sut.ChangeStatus(1, to);
+
+        result.Success.Should().BeFalse();
+        result.Error.Should().Be("This time slot is no longer available");
+        booking.Status.Should().Be(from);
+        _locksTaken.Should().Equal("appointments:worker:1");
+        ShouldHaveStagedNothing();
+        _notifications.Verify(n => n.PublishAsync(It.IsAny<string>(), It.IsAny<string>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task ChangeStatus_ReactivatingOntoAFreeTime_ChecksAndWritesWhileHoldingTheWorkersLock()
+    {
+        var (calendarReads, writes) = RecordWhatIsHeld();
+        var booking = Booking(1, "14:00", status: Status.Cancelled);
+        SetupAppointments(booking);
+
+        var result = await _sut.ChangeStatus(1, Status.Scheduled);
+
+        result.Success.Should().BeTrue();
+        result.Data!.Status.Should().Be(Status.Scheduled);
+        calendarReads.Should().NotBeEmpty().And.OnlyContain(held => held == "appointments:worker:1");
+        writes.Should().Equal("appointments:worker:1");
+        ShouldHaveBeenWrittenUnderLock("appointments:worker:1");
+    }
+
+    [Theory]
+    [InlineData(Status.Scheduled, Status.OnGoing)]
+    [InlineData(Status.OnGoing, Status.Scheduled)]
+    [InlineData(Status.Scheduled, Status.Cancelled)]
+    [InlineData(Status.OnGoing, Status.Completed)]
+    [InlineData(Status.Cancelled, Status.Completed)]
+    public async Task ChangeStatus_ThatClaimsNoSlotTheBookingDidNotHold_IsNotChecked(Status from, Status to)
+    {
+        // Starting, finishing or cancelling a booking keeps or gives up a
+        // slot it already held, so there is nothing to check — not even next
+        // to an overlap already on the calendar, which must not block the
+        // barber from starting the appointment in front of them.
+        var booking = Booking(1, "14:00", status: from);
+        SetupAppointments(booking);
+        SetupCalendar(1, booking, Booking(99, "14:15"));
+
+        var result = await _sut.ChangeStatus(1, to);
+
+        result.Success.Should().BeTrue();
+        result.Data!.Status.Should().Be(to);
+        _appointmentRepo.Verify(r => r.GetByWorker(It.IsAny<int>()), Times.Never);
+        _uow.Verify(u => u.SaveAsync(), Times.Once);
+    }
+
+    [Fact]
+    public async Task ChangeStatus_Reactivating_WhenTheBookingChangedWorkerBeforeTheLock_ReturnsAConflictAndWritesNothing()
+    {
+        // Read with worker 1, so worker 1 is what was locked; by the time the
+        // lock was granted the booking had been handed to worker 2.
+        var handedOver = Booking(1, "14:00", workerId: 2, status: Status.Cancelled);
+        _appointmentRepo
+            .SetupSequence(r => r.GetByIdAsync(
+                1,
+                It.IsAny<System.Linq.Expressions.Expression<Func<Appointment, object>>[]>()))
+            .ReturnsAsync(Booking(1, "14:00", workerId: 1, status: Status.Cancelled))
+            .ReturnsAsync(handedOver);
+
+        var act = () => _sut.ChangeStatus(1, Status.Scheduled);
+
+        (await act.Should().ThrowAsync<ConcurrencyConflictException>())
+            .Which.LockNotAcquired.Should().BeFalse();
+        handedOver.Status.Should().Be(Status.Cancelled);
+        ShouldHaveStagedNothing();
+    }
+
+    [Fact]
+    public async Task ChangeStatus_Reactivating_WhenTheWorkersLockCannotBeTaken_LetsTheConflictThroughAs409()
+    {
+        var booking = Booking(1, "14:00", status: Status.Cancelled);
+        SetupAppointments(booking);
+        _lockFailure = new ConcurrencyConflictException("lock timed out") { LockNotAcquired = true };
+
+        var act = () => _sut.ChangeStatus(1, Status.Scheduled);
+
+        (await act.Should().ThrowAsync<ConcurrencyConflictException>())
+            .Which.LockNotAcquired.Should().BeTrue();
+        booking.Status.Should().Be(Status.Cancelled);
+        ShouldHaveStagedNothing();
+        _notifications.Verify(n => n.PublishAsync(It.IsAny<string>(), It.IsAny<string>()), Times.Never);
+    }
+
+    // =========================
     // UPDATE
     // =========================
 

@@ -435,11 +435,13 @@ GO
 -- one after the other and cannot both pass. That is what stops overlaps
 -- (60 minutes at 10:00, 30 at 10:30), which no index can express.
 --
--- This index catches what bypasses the lock: a write path that does not
--- take it (reactivating a cancelled booking) or a hand-written UPDATE. Two
--- active bookings for the same worker at the same start time still cannot
--- both land. Filtered to the live statuses so a cancelled (3) or deleted (4)
--- booking releases the slot.
+-- This index catches what bypasses the lock. Every write in
+-- AppointmentsService that puts a booking on a calendar takes it (a
+-- booking, a recurring series, a reschedule, a delay, reactivating a
+-- cancelled booking), so what is left is a hand-written UPDATE, or a write
+-- path added later that forgets to. Two active bookings for the same worker
+-- at the same start time still cannot both land. Filtered to the live
+-- statuses so a cancelled (3) or deleted (4) booking releases the slot.
 --
 -- Neither is a serializable transaction around the check and the insert,
 -- which was tried first: its range locks were wide enough that bookings for
