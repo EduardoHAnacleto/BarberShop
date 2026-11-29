@@ -185,6 +185,7 @@ builder.Services.AddScoped<IWaitlistService, WaitlistService>();
 builder.Services.AddScoped<IWorkerScheduleService, WorkerScheduleService>();
 builder.Services.AddSingleton<IShopClock, ShopClock>();
 builder.Services.AddSingleton<TokenService>();
+builder.Services.AddSingleton<IGoogleTokenValidator, GoogleTokenValidator>();
 builder.Services.AddScoped<INotificationPublisher, SignalRNotificationPublisher>();
 
 // =========================

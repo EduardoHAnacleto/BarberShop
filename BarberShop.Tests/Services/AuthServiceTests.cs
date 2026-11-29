@@ -21,6 +21,7 @@ public class AuthServiceTests
     private readonly Mock<ISecurityStampService> _stamps;
     private readonly Mock<IRedisService> _redis;
     private readonly Mock<IEmailService> _emailService;
+    private readonly Mock<IGoogleTokenValidator> _google;
     private readonly TokenService _tokenService;
     private readonly IConfiguration _config;
     private readonly AuthService _sut;
@@ -51,7 +52,12 @@ public class AuthServiceTests
             .Setup(e => e.SendAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>()))
             .Returns(Task.CompletedTask);
 
-        _config = BuildConfig();
+        // Google's signature check, replaced per test with the identity the
+        // token is supposed to carry. Unconfigured, it returns null and any
+        // Google test that forgot to set it up fails loudly.
+        _google = new Mock<IGoogleTokenValidator>();
+
+        _config = BuildConfig(googleClientId: GoogleClientId);
         _tokenService = new TokenService(_config);
 
         _sut = new AuthService(
@@ -61,8 +67,11 @@ public class AuthServiceTests
             _config,
             _stamps.Object,
             _emailService.Object,
-            _redis.Object);
+            _redis.Object,
+            _google.Object);
     }
+
+    private const string GoogleClientId = "test-client-id.apps.googleusercontent.com";
 
     private static IConfiguration BuildConfig(string? googleClientId = null)
     {
@@ -958,7 +967,8 @@ public class AuthServiceTests
             configWithoutGoogle,
             _stamps.Object,
             _emailService.Object,
-            _redis.Object);
+            _redis.Object,
+            _google.Object);
 
         // Act
         var result = await sut.GoogleLoginAsync(new GoogleLoginDTO { IdToken = "any-token" });
@@ -982,7 +992,10 @@ public class AuthServiceTests
             configWithGoogle,
             _stamps.Object,
             _emailService.Object,
-            _redis.Object);
+            _redis.Object,
+            // The real validator, so the default implementation is shown to
+            // reject a malformed token (it fails parsing, before any network).
+            new GoogleTokenValidator());
 
         // Act — "bad-token" will cause GoogleJsonWebSignature.ValidateAsync to throw
         var result = await sut.GoogleLoginAsync(new GoogleLoginDTO { IdToken = "bad-token" });
@@ -992,5 +1005,213 @@ public class AuthServiceTests
         result.Error.Should().Be("Invalid Google token");
 
         _uow.Verify(u => u.SaveAsync(), Times.Never);
+    }
+
+    // =========================
+    // GOOGLE LOGIN — PAST THE TOKEN CHECK
+    // =========================
+    // Everything below used to be unreachable from a test: the token was
+    // checked with the static GoogleJsonWebSignature.ValidateAsync, so no
+    // test could get a valid identity past it.
+
+    private void SetupGoogleIdentity(
+        string email = "Ana.Lima@Gmail.com", string? name = "Ana Lima", bool verified = true) =>
+        _google
+            .Setup(g => g.ValidateAsync("google-id-token", GoogleClientId))
+            .ReturnsAsync(new GoogleIdentity("google-subject-123", email, verified, name));
+
+    private static GoogleLoginDTO MakeGoogleLoginDTO() => new() { IdToken = "google-id-token" };
+
+    // Captures the Customer and User a first-time sign-in stages.
+    private (List<Customer> Customers, List<User> Users) CaptureSignup()
+    {
+        var customers = new List<Customer>();
+        var users = new List<User>();
+        _userRepo.Setup(r => r.GetByEmailAsync(It.IsAny<string>())).ReturnsAsync((User?)null);
+        _customerRepo
+            .Setup(r => r.AddAsync(
+                It.IsAny<Customer>(),
+                It.IsAny<System.Linq.Expressions.Expression<Func<Customer, object>>[]>()))
+            .Callback((Customer c, System.Linq.Expressions.Expression<Func<Customer, object>>[] _) => customers.Add(c))
+            .ReturnsAsync((Customer c, System.Linq.Expressions.Expression<Func<Customer, object>>[] _) => c);
+        _userRepo
+            .Setup(r => r.AddAsync(
+                It.IsAny<User>(),
+                It.IsAny<System.Linq.Expressions.Expression<Func<User, object>>[]>()))
+            .Callback((User u, System.Linq.Expressions.Expression<Func<User, object>>[] _) => users.Add(u))
+            .ReturnsAsync((User u, System.Linq.Expressions.Expression<Func<User, object>>[] _) => u);
+        return (customers, users);
+    }
+
+    [Fact]
+    public async Task GoogleLoginAsync_ChecksTheTokenAgainstTheConfiguredClientId()
+    {
+        // The audience is what stops a token minted for some other Google app
+        // from signing in here.
+        SetupGoogleIdentity();
+        CaptureSignup();
+
+        await _sut.GoogleLoginAsync(MakeGoogleLoginDTO());
+
+        _google.Verify(g => g.ValidateAsync("google-id-token", GoogleClientId), Times.Once);
+    }
+
+    [Fact]
+    public async Task GoogleLoginAsync_FirstTimeSignIn_CreatesAClientAndTheirCustomerProfileInOneSave()
+    {
+        SetupGoogleIdentity();
+        var (customers, users) = CaptureSignup();
+
+        var result = await _sut.GoogleLoginAsync(MakeGoogleLoginDTO());
+
+        result.Success.Should().BeTrue();
+        result.Data!.Token.Should().NotBeNullOrEmpty();
+        result.Data.Email.Should().Be("ana.lima@gmail.com");
+        result.Data.UserRole.Should().Be(UserRoles.Client.ToString());
+
+        var customer = customers.Should().ContainSingle().Subject;
+        customer.Name.Should().Be("Ana Lima");
+        customer.Email.Should().Be("ana.lima@gmail.com");
+
+        var user = users.Should().ContainSingle().Subject;
+        user.Email.Should().Be("ana.lima@gmail.com");
+        user.GoogleId.Should().Be("google-subject-123");
+        user.UserRole.Should().Be(UserRoles.Client);
+        user.IsActive.Should().BeTrue();
+        // No password: such an account signs in only with Google.
+        user.PasswordHash.Should().BeEmpty();
+        // Linked by navigation property, so both rows go in one SaveChanges —
+        // the only atomic write EnableRetryOnFailure allows. A manual
+        // transaction here is what once broke every first-time sign-in.
+        user.Customer.Should().BeSameAs(customer);
+        _uow.Verify(u => u.SaveAsync(), Times.Once);
+    }
+
+    [Fact]
+    public async Task GoogleLoginAsync_FirstTimeSignIn_WithoutAName_NamesTheCustomerAfterTheEmail()
+    {
+        SetupGoogleIdentity(name: null);
+        var (customers, _) = CaptureSignup();
+
+        await _sut.GoogleLoginAsync(MakeGoogleLoginDTO());
+
+        customers.Should().ContainSingle().Which.Name.Should().Be("ana.lima");
+    }
+
+    [Fact]
+    public async Task GoogleLoginAsync_FirstTimeSignIn_InvalidatesTheCachedUsersAndCustomersLists()
+    {
+        SetupGoogleIdentity();
+        CaptureSignup();
+
+        await _sut.GoogleLoginAsync(MakeGoogleLoginDTO());
+
+        _redis.Verify(r => r.InvalidateByPrefixAsync("users"), Times.Once);
+        _redis.Verify(r => r.InvalidateByPrefixAsync("customers"), Times.Once);
+    }
+
+    [Fact]
+    public async Task GoogleLoginAsync_FirstTimeSignIn_WhenRedisIsDown_StillSignsIn()
+    {
+        // The account is committed before the caches are touched; reporting
+        // "Registration failed" for it would make the retry a returning user
+        // whose first attempt "failed".
+        SetupGoogleIdentity();
+        CaptureSignup();
+        SetupRedisDown();
+
+        var result = await _sut.GoogleLoginAsync(MakeGoogleLoginDTO());
+
+        result.Success.Should().BeTrue();
+        result.Data!.Token.Should().NotBeNullOrEmpty();
+        _redis.Verify(r => r.InvalidateByPrefixAsync("users"), Times.Once);
+        _redis.Verify(r => r.InvalidateByPrefixAsync("customers"), Times.Once);
+    }
+
+    [Fact]
+    public async Task GoogleLoginAsync_FirstTimeSignIn_WhenTheSaveFails_ReturnsRegistrationFailed()
+    {
+        SetupGoogleIdentity();
+        CaptureSignup();
+        _uow.Setup(u => u.SaveAsync()).ThrowsAsync(new InvalidOperationException("database down"));
+
+        var result = await _sut.GoogleLoginAsync(MakeGoogleLoginDTO());
+
+        result.Success.Should().BeFalse();
+        result.Error.Should().Be("Registration failed. Please try again.");
+        _redis.Verify(r => r.InvalidateByPrefixAsync(It.IsAny<string>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task GoogleLoginAsync_ReturningGoogleUser_SignsInWithoutWritingAnything()
+    {
+        SetupGoogleIdentity();
+        var user = MakeUser(email: "ana.lima@gmail.com");
+        user.GoogleId = "google-subject-123";
+        _userRepo.Setup(r => r.GetByEmailAsync("ana.lima@gmail.com")).ReturnsAsync(user);
+
+        var result = await _sut.GoogleLoginAsync(MakeGoogleLoginDTO());
+
+        result.Success.Should().BeTrue();
+        result.Data!.Token.Should().NotBeNullOrEmpty();
+        result.Data.Email.Should().Be("ana.lima@gmail.com");
+        _customerRepo.Verify(r => r.AddAsync(
+            It.IsAny<Customer>(),
+            It.IsAny<System.Linq.Expressions.Expression<Func<Customer, object>>[]>()), Times.Never);
+        _userRepo.Verify(r => r.AddAsync(
+            It.IsAny<User>(),
+            It.IsAny<System.Linq.Expressions.Expression<Func<User, object>>[]>()), Times.Never);
+        _uow.Verify(u => u.SaveAsync(), Times.Never);
+        _redis.Verify(r => r.InvalidateByPrefixAsync(It.IsAny<string>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task GoogleLoginAsync_ExistingPasswordAccount_IsLinkedToTheGoogleIdentity()
+    {
+        // Signed up with a password, now signs in with Google for the first
+        // time: the same record, from now on reachable both ways.
+        SetupGoogleIdentity();
+        var user = MakeUser(email: "ana.lima@gmail.com");
+        _userRepo.Setup(r => r.GetByEmailAsync("ana.lima@gmail.com")).ReturnsAsync(user);
+
+        var result = await _sut.GoogleLoginAsync(MakeGoogleLoginDTO());
+
+        result.Success.Should().BeTrue();
+        user.GoogleId.Should().Be("google-subject-123");
+        _userRepo.Verify(r => r.Update(
+            user,
+            It.IsAny<System.Linq.Expressions.Expression<Func<User, object>>[]>()), Times.Once);
+        _uow.Verify(u => u.SaveAsync(), Times.Once);
+        _customerRepo.Verify(r => r.AddAsync(
+            It.IsAny<Customer>(),
+            It.IsAny<System.Linq.Expressions.Expression<Func<Customer, object>>[]>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task GoogleLoginAsync_ReturningInactiveUser_IsRefused()
+    {
+        SetupGoogleIdentity();
+        var user = MakeUser(email: "ana.lima@gmail.com", isActive: false);
+        user.GoogleId = "google-subject-123";
+        _userRepo.Setup(r => r.GetByEmailAsync("ana.lima@gmail.com")).ReturnsAsync(user);
+
+        var result = await _sut.GoogleLoginAsync(MakeGoogleLoginDTO());
+
+        result.Success.Should().BeFalse();
+        result.Error.Should().Be("Account is inactive");
+    }
+
+    [Fact]
+    public async Task GoogleLoginAsync_WithAnUnverifiedEmail_IsRefusedBeforeAnyLookup()
+    {
+        // An unverified address could be anyone's; matching it to an
+        // existing account would hand that account over.
+        SetupGoogleIdentity(verified: false);
+
+        var result = await _sut.GoogleLoginAsync(MakeGoogleLoginDTO());
+
+        result.Success.Should().BeFalse();
+        result.Error.Should().Be("Google account email is not verified");
+        _userRepo.Verify(r => r.GetByEmailAsync(It.IsAny<string>()), Times.Never);
     }
 }

@@ -3,7 +3,6 @@ using BarberShop.Application.DTOs;
 using BarberShop.Application.Interfaces;
 using BarberShop.Domain.Enums;
 using BarberShop.Domain.Models;
-using Google.Apis.Auth;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 using System.Diagnostics;
@@ -57,6 +56,7 @@ public class AuthService : IAuthService
     private readonly ISecurityStampService _stamps;
     private readonly IEmailService _email;
     private readonly IRedisService _redis;
+    private readonly IGoogleTokenValidator _google;
 
     public AuthService(
         IUnitOfWork uow,
@@ -65,7 +65,8 @@ public class AuthService : IAuthService
         IConfiguration config,
         ISecurityStampService stamps,
         IEmailService email,
-        IRedisService redis)
+        IRedisService redis,
+        IGoogleTokenValidator google)
     {
         _uow = uow;
         _token = token;
@@ -74,6 +75,7 @@ public class AuthService : IAuthService
         _stamps = stamps;
         _email = email;
         _redis = redis;
+        _google = google;
     }
 
     // =========================
@@ -202,7 +204,7 @@ public class AuthService : IAuthService
 
         _logger.LogInformation("Google login attempt");
 
-        GoogleJsonWebSignature.Payload payload;
+        GoogleIdentity payload;
 
         try
         {
@@ -216,11 +218,7 @@ public class AuthService : IAuthService
                 return Result<AuthResponseDTO>.Fail("Google login is not configured");
             }
 
-            var settings = new GoogleJsonWebSignature.ValidationSettings
-            {
-                Audience = new[] { googleClientId }
-            };
-            payload = await GoogleJsonWebSignature.ValidateAsync(dto.IdToken, settings);
+            payload = await _google.ValidateAsync(dto.IdToken, googleClientId);
         }
         catch (Exception ex)
         {
