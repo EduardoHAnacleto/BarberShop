@@ -215,6 +215,37 @@ public class AppointmentsServiceTests
             RepeatWeeks = repeatWeeks,
         };
 
+    // A 30-minute booking on 2026-07-10 at time ("14:00") with workerId.
+    private static Appointment Booking(
+        int id, string time, int workerId = 1, Status status = Status.Scheduled)
+    {
+        var booking = MakeAppointment(id, status, At(time));
+        booking.WorkerId = workerId;
+        booking.Worker = new Worker { Id = workerId, Name = $"Barber {workerId}" };
+        booking.Service = new Service { Id = 1, Name = "Haircut", Duration = 30, Price = 35 };
+        return booking;
+    }
+
+    private static DateTime At(string time) => DateTime.Parse($"2026-07-10T{time}:00");
+
+    // Where GetByIdAsync finds each of these, by its id.
+    private void SetupAppointments(params Appointment[] appointments)
+    {
+        foreach (var appointment in appointments)
+            _appointmentRepo
+                .Setup(r => r.GetByIdAsync(
+                    appointment.Id,
+                    It.IsAny<System.Linq.Expressions.Expression<Func<Appointment, object>>[]>()))
+                .ReturnsAsync(appointment);
+    }
+
+    // What GetByWorker reads for workerId: the worker's whole calendar, any
+    // booking being changed included, as the repository returns it.
+    private void SetupCalendar(int workerId, params Appointment[] bookings) =>
+        _appointmentRepo
+            .Setup(r => r.GetByWorker(workerId))
+            .ReturnsAsync(bookings.ToList());
+
     // =========================
     // GET ALL
     // =========================
@@ -1663,7 +1694,7 @@ public class AppointmentsServiceTests
                 It.IsAny<System.Linq.Expressions.Expression<Func<Appointment, object>>[]>()),
             Times.Once);
 
-        _uow.Verify(u => u.SaveAsync(), Times.Once);
+        ShouldHaveBeenWrittenUnderLock("appointments:worker:1");
     }
 
     [Fact]
@@ -1721,7 +1752,176 @@ public class AppointmentsServiceTests
                 It.IsAny<System.Linq.Expressions.Expression<Func<Appointment, object>>[]>()),
             Times.Exactly(2));
 
-        _uow.Verify(u => u.SaveAsync(), Times.Once);
+        ShouldHaveBeenWrittenUnderLock("appointments:worker:1");
+    }
+
+    // =========================
+    // DELAY APPOINTMENTS — THE CALENDAR AND THE LOCKS
+    // =========================
+
+    [Fact]
+    public async Task DelayAppointments_IntoABookingOutsideTheBatch_RefusesTheWholeBatchAndMovesNothing()
+    {
+        // 14:00 and 15:00, half an hour each, delayed by half an hour. The
+        // first lands on a free 14:30; the second would run from 15:30 to
+        // 16:00, into the client at 15:45, who is not being moved. Different
+        // start times, so the booking key never saw it — the delay used to
+        // check nothing, and moved both.
+        var first = Booking(1, "14:00");
+        var second = Booking(2, "15:00");
+        SetupAppointments(first, second);
+        SetupCalendar(1, first, second, Booking(99, "15:45"));
+
+        var result = await _sut.DelayAppointments([1, 2], TimeSpan.FromMinutes(30));
+
+        result.Success.Should().BeFalse();
+        result.Error.Should().Be(
+            "Appointment 2 would move to 2026-07-10 15:30 and overlap appointment 99 at 2026-07-10 15:45, so nothing was delayed.");
+        // Not even the first one, which had room: a half-delayed day is worse
+        // than one that was not delayed at all.
+        first.ScheduledFor.Should().Be(At("14:00"));
+        second.ScheduledFor.Should().Be(At("15:00"));
+        ShouldHaveStagedNothing();
+        _locksTaken.Should().Equal("appointments:worker:1");
+        _notifications.Verify(n => n.PublishAsync(It.IsAny<string>(), It.IsAny<string>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task DelayAppointments_BackToBackBookingsInTheBatch_MoveTogether()
+    {
+        // 14:00 and 14:30 delayed by half an hour: the first lands on the time
+        // the second is leaving. They move as one, so that is not a clash —
+        // refusing it would make "the barber is running late" impossible on
+        // any full afternoon. The second now ends at 15:30, where the next
+        // client, who is not moving, starts; touching is not overlapping.
+        var first = Booking(1, "14:00");
+        var second = Booking(2, "14:30");
+        SetupAppointments(first, second);
+        SetupCalendar(1, first, second, Booking(99, "15:30"));
+
+        var result = await _sut.DelayAppointments([1, 2], TimeSpan.FromMinutes(30));
+
+        result.Success.Should().BeTrue();
+        result.Data!.Select(a => a.ScheduledFor).Should().Equal(At("14:30"), At("15:00"));
+        first.ScheduledFor.Should().Be(At("14:30"));
+        second.ScheduledFor.Should().Be(At("15:00"));
+        ShouldHaveBeenWrittenUnderLock("appointments:worker:1");
+    }
+
+    [Fact]
+    public async Task DelayAppointments_ChecksAndMovesWhileHoldingTheLockOfEveryWorkerInTheBatch()
+    {
+        // A delay is a check-then-write like a reschedule, and races like
+        // one: a booking made between the check and the commit is not seen.
+        // So every calendar the batch touches is locked before it is read.
+        var (calendarReads, writes) = RecordWhatIsHeld();
+        SetupAppointments(Booking(1, "14:00", workerId: 1), Booking(2, "14:00", workerId: 2));
+
+        var result = await _sut.DelayAppointments([1, 2], TimeSpan.FromMinutes(30));
+
+        result.Success.Should().BeTrue();
+        const string both = "appointments:worker:1,appointments:worker:2";
+        calendarReads.Should().NotBeEmpty().And.OnlyContain(held => held == both);
+        writes.Should().Equal(both, both);
+        ShouldHaveBeenWrittenUnderLock("appointments:worker:1", "appointments:worker:2");
+    }
+
+    [Fact]
+    public async Task DelayAppointments_ChecksEachBookingAgainstItsOwnWorkersCalendar()
+    {
+        // Both at 14:00, with different barbers. Only worker 2 has a client
+        // at 14:45, so it is worker 2's booking that cannot move to 14:30.
+        var withWorker1 = Booking(1, "14:00", workerId: 1);
+        var withWorker2 = Booking(2, "14:00", workerId: 2);
+        SetupAppointments(withWorker1, withWorker2);
+        SetupCalendar(1, withWorker1);
+        SetupCalendar(2, withWorker2, Booking(99, "14:45", workerId: 2));
+
+        var result = await _sut.DelayAppointments([1, 2], TimeSpan.FromMinutes(30));
+
+        result.Success.Should().BeFalse();
+        result.Error.Should().Be(
+            "Appointment 2 would move to 2026-07-10 14:30 and overlap appointment 99 at 2026-07-10 14:45, so nothing was delayed.");
+        withWorker1.ScheduledFor.Should().Be(At("14:00"));
+        withWorker2.ScheduledFor.Should().Be(At("14:00"));
+        ShouldHaveStagedNothing();
+    }
+
+    [Fact]
+    public async Task DelayAppointments_MovesBookingsThatHoldNoSlotWithoutCheckingThem()
+    {
+        // A cancelled booking in the batch is moved as it always was, onto a
+        // taken time if that is where the delay puts it: it holds no slot, so
+        // it cannot clash. And a cancelled booking left where it is does not
+        // block an active one.
+        var cancelled = Booking(1, "14:00", status: Status.Cancelled);
+        var active = Booking(2, "16:00");
+        SetupAppointments(cancelled, active);
+        SetupCalendar(1,
+            cancelled, active,
+            Booking(98, "14:30"),
+            Booking(99, "16:30", status: Status.Cancelled));
+
+        var result = await _sut.DelayAppointments([1, 2], TimeSpan.FromMinutes(30));
+
+        result.Success.Should().BeTrue();
+        cancelled.ScheduledFor.Should().Be(At("14:30"));
+        active.ScheduledFor.Should().Be(At("16:30"));
+    }
+
+    [Fact]
+    public async Task DelayAppointments_WhenAnIdIsListedTwice_MovesThatBookingOnce()
+    {
+        // Listed twice, it used to be moved twice — to a time no check had
+        // looked at, since the check is made for one delay.
+        var booking = Booking(1, "14:00");
+        SetupAppointments(booking);
+
+        var result = await _sut.DelayAppointments([1, 1], TimeSpan.FromMinutes(30));
+
+        result.Success.Should().BeTrue();
+        result.Data.Should().ContainSingle();
+        booking.ScheduledFor.Should().Be(At("14:30"));
+    }
+
+    [Fact]
+    public async Task DelayAppointments_WhenABookingChangedWorkerBeforeTheLock_ReturnsAConflictAndMovesNothing()
+    {
+        // Read with worker 1, so worker 1 is what was locked; by the time the
+        // lock was granted the booking had been handed to worker 2, whose
+        // calendar this request does not hold.
+        var handedOver = Booking(1, "14:00", workerId: 2);
+        _appointmentRepo
+            .SetupSequence(r => r.GetByIdAsync(
+                1,
+                It.IsAny<System.Linq.Expressions.Expression<Func<Appointment, object>>[]>()))
+            .ReturnsAsync(Booking(1, "14:00", workerId: 1))
+            .ReturnsAsync(handedOver);
+
+        var act = () => _sut.DelayAppointments([1], TimeSpan.FromMinutes(30));
+
+        (await act.Should().ThrowAsync<ConcurrencyConflictException>())
+            .Which.LockNotAcquired.Should().BeFalse();
+        _locksTaken.Should().Equal("appointments:worker:1");
+        handedOver.ScheduledFor.Should().Be(At("14:00"));
+        ShouldHaveStagedNothing();
+    }
+
+    [Fact]
+    public async Task DelayAppointments_WhenAWorkersLockCannotBeTaken_LetsTheConflictThroughAs409()
+    {
+        // "Busy, try again", not "taken": it reaches the global handler's 409.
+        var booking = Booking(1, "14:00");
+        SetupAppointments(booking);
+        _lockFailure = new ConcurrencyConflictException("lock timed out") { LockNotAcquired = true };
+
+        var act = () => _sut.DelayAppointments([1], TimeSpan.FromMinutes(30));
+
+        (await act.Should().ThrowAsync<ConcurrencyConflictException>())
+            .Which.LockNotAcquired.Should().BeTrue();
+        booking.ScheduledFor.Should().Be(At("14:00"));
+        ShouldHaveStagedNothing();
+        _notifications.Verify(n => n.PublishAsync(It.IsAny<string>(), It.IsAny<string>()), Times.Never);
     }
 
     // =========================

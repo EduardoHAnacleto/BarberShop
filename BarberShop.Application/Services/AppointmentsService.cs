@@ -6,6 +6,7 @@ using BarberShop.Domain.Models;
 using Microsoft.Extensions.Logging;
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
+using System.Globalization;
 
 namespace BarberShop.Application.Services;
 
@@ -216,15 +217,15 @@ public class AppointmentsService : BaseService, IAppointmentsService
         //
         // The lock closes that race. Every booking write that puts an
         // appointment on a worker's calendar here — this one, a recurring
-        // series, a reschedule — first takes an exclusive lock on that
-        // worker's calendar (WorkerCalendarLock) and holds it until its write
-        // is committed. A second request for the same worker waits, and reads
-        // the calendar only once the first booking is in it, so a 60-minute
-        // booking at 10:00 and a 30-minute one at 10:30 arriving together can
-        // no longer both pass the read. Bookings for different workers never
-        // wait for each other. That is why the check, the price lookup and the
-        // Add all happen inside the delegate: anything read before the lock
-        // may already be stale by the time it is granted.
+        // series, a reschedule, a delay — first takes an exclusive lock on
+        // that worker's calendar (WorkerCalendarLock) and holds it until its
+        // write is committed. A second request for the same worker waits, and
+        // reads the calendar only once the first booking is in it, so a
+        // 60-minute booking at 10:00 and a 30-minute one at 10:30 arriving
+        // together can no longer both pass the read. Bookings for different
+        // workers never wait for each other. That is why the check, the price
+        // lookup and the Add all happen inside the delegate: anything read
+        // before the lock may already be stale by the time it is granted.
         //
         // An application lock rather than a serializable transaction around
         // the same check and insert, which was tried first: its range locks
@@ -235,12 +236,11 @@ public class AppointmentsService : BaseService, IAppointmentsService
         // second request simply queues behind the first.
         //
         // The unique index on (WorkerId, ScheduledFor) over active bookings
-        // stays as the backstop for writers that do not take the lock
-        // (DelayAppointments, a status change that reactivates a booking, a
-        // hand-written SQL fix): two active bookings for the same worker at
-        // the same start time still cannot both land. Infrastructure
-        // translates that duplicate-key error into
-        // ConcurrencyConflictException, caught below.
+        // stays as the backstop for writers that do not take the lock (a
+        // status change that reactivates a booking, a hand-written SQL fix):
+        // two active bookings for the same worker at the same start time
+        // still cannot both land. Infrastructure translates that duplicate-key
+        // error into ConcurrencyConflictException, caught below.
         Result<Appointment> booking;
         try
         {
@@ -500,18 +500,39 @@ public class AppointmentsService : BaseService, IAppointmentsService
         if (service == null)
             return false; // Missing service is validated elsewhere.
 
-        var proposedStart = scheduledFor;
-        var proposedEnd = scheduledFor.AddMinutes(service.Duration);
-
         var existing = await _uow.Appointments.GetByWorker(workerId) ?? [];
 
-        // Two half-open intervals [a,b) and [c,d) overlap iff a < d && c < b.
-        return existing.Any(a =>
-            a.Id != excludeAppointmentId &&
-            a.Status is Status.Scheduled or Status.OnGoing &&
-            proposedStart < a.ScheduledFor.AddMinutes(a.Service?.Duration ?? service.Duration) &&
-            a.ScheduledFor < proposedEnd);
+        return FirstOverlap(
+            existing, scheduledFor, service.Duration,
+            excludeAppointmentId is { } excluded ? [excluded] : []) is not null;
     }
+
+    // The earliest active appointment in calendar that a booking for
+    // [start, start + durationMinutes) would overlap, skipping excludedIds;
+    // null when there is none. The one overlap rule, shared by every write
+    // that puts a booking on a calendar. An appointment whose service was not
+    // loaded is taken to be durationMinutes long.
+    private static Appointment? FirstOverlap(
+        IEnumerable<Appointment> calendar, DateTime start, int durationMinutes,
+        IReadOnlyCollection<int> excludedIds)
+    {
+        var end = start.AddMinutes(durationMinutes);
+
+        // Two half-open intervals [a,b) and [c,d) overlap iff a < d && c < b.
+        return calendar
+            .Where(a =>
+                !excludedIds.Contains(a.Id) &&
+                IsActive(a.Status) &&
+                start < a.ScheduledFor.AddMinutes(a.Service?.Duration ?? durationMinutes) &&
+                a.ScheduledFor < end)
+            .OrderBy(a => a.ScheduledFor)
+            .FirstOrDefault();
+    }
+
+    // Scheduled and OnGoing bookings hold their slot; Completed, Cancelled
+    // and Deleted ones have let it go. The same line the booking key's filter
+    // draws ([AppointmentStatus] IN (0, 1)).
+    private static bool IsActive(Status status) => status is Status.Scheduled or Status.OnGoing;
 
     // =========================
     // UPDATE
@@ -930,25 +951,113 @@ public class AppointmentsService : BaseService, IAppointmentsService
         if (time <= TimeSpan.Zero)
             return Result<List<AppointmentResponseDTO>>.Fail("Delay time must be greater than zero");
 
-        var results = new List<AppointmentResponseDTO?>();
-        foreach (var id in idList)
+        // A booking listed twice is still delayed once. It used to be moved
+        // twice, to a time the check below would never have looked at.
+        var ids = idList.Distinct().ToList();
+
+        // Read once before locking, only to learn whose calendars the batch
+        // is on. Everything that decides the outcome is read again under the
+        // locks.
+        var workerIds = new HashSet<int>();
+        foreach (var id in ids)
         {
-            var entity = await _uow.Appointments.GetByIdAsync(id);
-
-            if (entity == null)
-            {
-                _logger.LogWarning("Appointment {AppointmentId} not found for delay", id);
-                continue;
-            }
-
-            entity.ScheduledFor = entity.ScheduledFor.Add(time);
-            entity.LastUpdatedAt = DateTime.UtcNow;
-            _uow.Appointments.Update(entity);
-
-            results.Add(_mapper.Map<AppointmentResponseDTO>(entity));
+            if (await _uow.Appointments.GetByIdAsync(id) is { } found)
+                workerIds.Add(found.WorkerId);
         }
 
-        await _uow.SaveAsync();
+        if (workerIds.Count == 0)
+        {
+            _logger.LogWarning("None of the {Count} appointments to delay were found", ids.Count);
+            return Result<List<AppointmentResponseDTO>>.Ok([]);
+        }
+
+        // A delay puts bookings on times nobody has checked, the same
+        // check-then-write as a reschedule, so it takes the lock of every
+        // worker it moves bookings for (see Create). It used to take none and
+        // check nothing: the booking key only refuses two bookings at the same
+        // start time, so a 30-minute booking pushed from 15:00 to 15:30 onto a
+        // client at 15:45 was saved. RunLockedAsync takes the keys in one
+        // fixed order, so two batches over the same workers cannot deadlock.
+        var outcome = await _uow.RunLockedAsync(
+            workerIds.Select(WorkerCalendarLock).ToList(),
+            async () =>
+            {
+                var batch = new List<Appointment>();
+                foreach (var id in ids)
+                {
+                    var entity = await _uow.Appointments.GetByIdAsync(id);
+
+                    if (entity == null)
+                    {
+                        _logger.LogWarning("Appointment {AppointmentId} not found for delay", id);
+                        continue;
+                    }
+
+                    // Handed to another worker between the read above and the
+                    // lock, so it is on a calendar this request does not hold.
+                    // A conflict, as in Update: the global handler's 409 says
+                    // to refresh and try again.
+                    if (!workerIds.Contains(entity.WorkerId))
+                        throw new ConcurrencyConflictException(
+                            $"Appointment {id} moved to worker {entity.WorkerId} while this delay waited for its locks.");
+
+                    batch.Add(entity);
+                }
+
+                // Every move is checked before any is made. The whole batch
+                // moves or none of it does — a half-delayed day is worse than
+                // one that was not delayed — and a refusal must leave nothing
+                // staged, since whatever is staged when this returns is saved.
+                //
+                // The batch moves as one, so its bookings are not checked
+                // against each other: 14:00 and 14:30 delayed by half an hour
+                // land at 14:30 and 15:00, and the first taking the time the
+                // second is leaving is the point, not a clash. Only bookings
+                // that stay where they are can be run into. Bookings that are
+                // not active are moved as they always were, unchecked: they
+                // hold no slot, so they cannot take one from anybody.
+                var batchIds = batch.Select(a => a.Id).ToHashSet();
+                var calendars = new Dictionary<int, List<Appointment>>();
+                foreach (var entity in batch.Where(a => IsActive(a.Status)))
+                {
+                    var service = await _uow.Services.GetByIdAsync(entity.ServiceId);
+                    if (service == null)
+                        continue; // As in HasConflictAsync.
+
+                    // One read per worker, not per booking: the calendar is
+                    // the worker's whole history, and every other booking
+                    // for that worker waits while this request reads it.
+                    if (!calendars.TryGetValue(entity.WorkerId, out var calendar))
+                        calendars[entity.WorkerId] = calendar =
+                            await _uow.Appointments.GetByWorker(entity.WorkerId) ?? [];
+
+                    var newStart = entity.ScheduledFor.Add(time);
+                    if (FirstOverlap(calendar, newStart, service.Duration, batchIds) is { } collision)
+                    {
+                        _logger.LogWarning(
+                            "Delay rejected — appointment {AppointmentId} moved to {ScheduledFor} would overlap appointment {OtherAppointmentId} at {OtherScheduledFor}",
+                            entity.Id, newStart, collision.Id, collision.ScheduledFor);
+                        return Result<List<Appointment>>.Fail(string.Create(
+                            CultureInfo.InvariantCulture,
+                            $"Appointment {entity.Id} would move to {newStart:yyyy-MM-dd HH:mm} and overlap appointment {collision.Id} at {collision.ScheduledFor:yyyy-MM-dd HH:mm}, so nothing was delayed."));
+                    }
+                }
+
+                foreach (var entity in batch)
+                {
+                    entity.ScheduledFor = entity.ScheduledFor.Add(time);
+                    entity.LastUpdatedAt = DateTime.UtcNow;
+                    _uow.Appointments.Update(entity);
+                }
+
+                return Result<List<Appointment>>.Ok(batch);
+            });
+
+        if (!outcome.Success)
+            return Result<List<AppointmentResponseDTO>>.Fail(outcome.Error!);
+
+        var results = _mapper.Map<List<AppointmentResponseDTO>>(outcome.Data);
+
         await InvalidateAndNotifyAsync("appointments", "AppointmentsChanged");
 
         _appointmentsDelayed.Add(results.Count,
@@ -958,7 +1067,7 @@ public class AppointmentsService : BaseService, IAppointmentsService
             "{Delayed} of {Total} appointments delayed by {Minutes} minutes",
             results.Count, idList.Count, time.TotalMinutes);
 
-        return Result<List<AppointmentResponseDTO>>.Ok(results!);
+        return Result<List<AppointmentResponseDTO>>.Ok(results);
     }
 
     // =========================

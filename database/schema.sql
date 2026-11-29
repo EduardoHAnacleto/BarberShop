@@ -436,10 +436,10 @@ GO
 -- (60 minutes at 10:00, 30 at 10:30), which no index can express.
 --
 -- This index catches what bypasses the lock: a write path that does not
--- take it (moving bookings in bulk, reactivating a cancelled one) or a
--- hand-written UPDATE. Two active bookings for the same worker at the same
--- start time still cannot both land. Filtered to the live statuses so a
--- cancelled (3) or deleted (4) booking releases the slot.
+-- take it (reactivating a cancelled booking) or a hand-written UPDATE. Two
+-- active bookings for the same worker at the same start time still cannot
+-- both land. Filtered to the live statuses so a cancelled (3) or deleted (4)
+-- booking releases the slot.
 --
 -- Neither is a serializable transaction around the check and the insert,
 -- which was tried first: its range locks were wide enough that bookings for
