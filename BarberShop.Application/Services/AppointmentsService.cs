@@ -563,8 +563,23 @@ public class AppointmentsService : BaseService, IAppointmentsService
             return from == Status.Completed ? completedAt ?? DateTime.UtcNow : DateTime.UtcNow;
         }
 
+        if (IsCalledOff(to) && !IsCalledOff(from))
+        {
+            // Called off now — from the calendar, or from a completion that
+            // did not stand: now is when it ended, as the cancel endpoints
+            // record it. A no-show marked from the worker portal (Cancelled
+            // through ChangeStatus) or a cancellation saved from the admin
+            // form used to leave no date at all, and one made from Completed
+            // kept the completion's.
+            return DateTime.UtcNow;
+        }
+
+        // Unchanged, still active, or moved between Cancelled and Deleted —
+        // the same ending under another name, which keeps its date.
         return completedAt;
     }
+
+    private static bool IsCalledOff(Status status) => status is Status.Cancelled or Status.Deleted;
 
     // =========================
     // UPDATE

@@ -2505,4 +2505,74 @@ public class AppointmentsServiceTests
 
         ShouldBeNow(booking.CompletedAt);
     }
+
+    // =========================
+    // COMPLETEDAT ON A CANCELLATION
+    // =========================
+    // For a cancellation, CompletedAt is when the booking was called off:
+    // CancelAppointments and VirtualDelete stamp it as they do it. The same
+    // holds now when a status change (the worker portal's no-show is
+    // Cancelled) or a staff PUT calls a booking off.
+
+    [Theory]
+    [InlineData(Status.Scheduled, Status.Cancelled)]
+    [InlineData(Status.OnGoing, Status.Cancelled)]
+    [InlineData(Status.Scheduled, Status.Deleted)]
+    public async Task ChangeStatus_CallingOffABookingOnTheCalendar_RecordsWhen(Status from, Status to)
+    {
+        var booking = Booking(1, "14:00", status: from);
+        SetupAppointments(booking);
+
+        var result = await _sut.ChangeStatus(1, to);
+
+        result.Success.Should().BeTrue();
+        ShouldBeNow(booking.CompletedAt);
+        ShouldBeNow(result.Data!.CompletedAt);
+    }
+
+    [Theory]
+    [InlineData(Status.Cancelled)]
+    [InlineData(Status.Deleted)]
+    public async Task ChangeStatus_CallingOffACompletedBooking_RecordsWhenNotTheCompletion(Status to)
+    {
+        // The completion did not stand; the date it left is not when the
+        // booking was called off.
+        var booking = Booking(1, "14:00", status: Status.Completed);
+        booking.CompletedAt = EarlierEnding;
+        SetupAppointments(booking);
+
+        await _sut.ChangeStatus(1, to);
+
+        ShouldBeNow(booking.CompletedAt);
+    }
+
+    [Fact]
+    public async Task ChangeStatus_FromDeletedToCancelled_KeepsCompletedAt()
+    {
+        // The other direction of BetweenTwoEndings: the same ending, renamed.
+        var booking = Booking(1, "14:00", status: Status.Deleted);
+        booking.CompletedAt = EarlierEnding;
+        SetupAppointments(booking);
+
+        await _sut.ChangeStatus(1, Status.Cancelled);
+
+        booking.CompletedAt.Should().Be(EarlierEnding);
+    }
+
+    [Theory]
+    [InlineData(Status.Scheduled, Status.Cancelled)]
+    [InlineData(Status.Completed, Status.Cancelled)]
+    [InlineData(Status.OnGoing, Status.Deleted)]
+    public async Task Update_ByStaff_CallingOffABooking_RecordsWhen(Status from, Status to)
+    {
+        var booking = Booking(1, "14:00", status: from);
+        booking.CompletedAt = from == Status.Completed ? EarlierEnding : null;
+        SetupAppointments(booking);
+
+        var result = await _sut.Update(1, MakeRequestDTO(to, booking.ScheduledFor), isStaff: true);
+
+        result.Success.Should().BeTrue();
+        booking.Status.Should().Be(to);
+        ShouldBeNow(booking.CompletedAt);
+    }
 }
