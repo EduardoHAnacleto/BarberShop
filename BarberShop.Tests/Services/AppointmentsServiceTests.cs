@@ -7,6 +7,7 @@ using BarberShop.Domain.Models;
 using FluentAssertions;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
+using System.Reflection;
 
 namespace BarberShop.Tests.Services;
 
@@ -27,6 +28,16 @@ public class AppointmentsServiceTests
     private DateTime _now;
     private readonly IMapper _mapper;
     private readonly AppointmentsService _sut;
+
+    // RunLockedAsync, as far as these tests need it. Every lock key a call
+    // asked for is recorded, _heldLocks is non-null only while an operation
+    // is running inside one, and a test can make it fail the two ways the
+    // real one does: before the operation (the lock was never granted) or
+    // after it (the save at the commit was refused).
+    private readonly List<string> _locksTaken = [];
+    private IReadOnlyCollection<string>? _heldLocks;
+    private Exception? _lockFailure;
+    private Exception? _commitFailure;
 
     public AppointmentsServiceTests()
     {
@@ -63,6 +74,15 @@ public class AppointmentsServiceTests
         _uow.Setup(u => u.Workers).Returns(_workerRepo.Object);
         _uow.Setup(u => u.Customers).Returns(_customerRepo.Object);
         _uow.Setup(u => u.SaveAsync()).ReturnsAsync(1);
+        _uow.Setup(u => u.RunLockedAsync(
+                It.IsAny<IReadOnlyCollection<string>>(),
+                It.IsAny<Func<Task<It.IsAnyType>>>(),
+                It.IsAny<CancellationToken>()))
+            .Returns(new InvocationFunc(invocation =>
+                typeof(AppointmentsServiceTests)
+                    .GetMethod(nameof(RunLockedAsync), BindingFlags.NonPublic | BindingFlags.Instance)!
+                    .MakeGenericMethod(invocation.Method.GetGenericArguments()[0])
+                    .Invoke(this, [invocation.Arguments[0], invocation.Arguments[1]])!));
 
         _redis = new Mock<IRedisService>();
         _redis.Setup(r => r.GetAsync<List<AppointmentResponseDTO>>(It.IsAny<string>()))
@@ -110,6 +130,54 @@ public class AppointmentsServiceTests
     // =========================
     // HELPERS
     // =========================
+    private async Task<T> RunLockedAsync<T>(IReadOnlyCollection<string> keys, Func<Task<T>> operation)
+    {
+        if (_lockFailure is not null)
+            throw _lockFailure;
+
+        // The same key twice is one lock, as in UnitOfWork.
+        var distinct = keys.Distinct().ToList();
+        _locksTaken.AddRange(distinct);
+        _heldLocks = distinct;
+        try
+        {
+            var result = await operation();
+            if (_commitFailure is not null)
+                throw _commitFailure;
+            return result;
+        }
+        finally
+        {
+            _heldLocks = null;
+        }
+    }
+
+    // The booking path stages its write inside RunLockedAsync, which saves
+    // it. It must not call SaveAsync itself: a retried attempt would then
+    // save outside the commit that releases the lock.
+    private void ShouldHaveBeenWrittenUnderLock(params string[] keys)
+    {
+        _locksTaken.Should().BeEquivalentTo(keys);
+        _uow.Verify(u => u.SaveAsync(), Times.Never);
+    }
+
+    // RunLockedAsync saves whatever its operation staged, so a refusal has to
+    // return before anything is added or updated.
+    private void ShouldHaveStagedNothing()
+    {
+        _appointmentRepo.Verify(r =>
+            r.AddAsync(
+                It.IsAny<Appointment>(),
+                It.IsAny<System.Linq.Expressions.Expression<Func<Appointment, object>>[]>()),
+            Times.Never);
+        _appointmentRepo.Verify(r =>
+            r.Update(
+                It.IsAny<Appointment>(),
+                It.IsAny<System.Linq.Expressions.Expression<Func<Appointment, object>>[]>()),
+            Times.Never);
+        _uow.Verify(u => u.SaveAsync(), Times.Never);
+    }
+
     private static Appointment MakeAppointment(
         int id = 1,
         Status status = Status.Scheduled,
@@ -276,7 +344,7 @@ public class AppointmentsServiceTests
                 It.IsAny<System.Linq.Expressions.Expression<Func<Appointment, object>>[]>()),
             Times.Once);
 
-        _uow.Verify(u => u.SaveAsync(), Times.Once);
+        ShouldHaveBeenWrittenUnderLock("appointments:worker:1");
     }
 
     [Fact]
@@ -339,14 +407,110 @@ public class AppointmentsServiceTests
                 It.IsAny<System.Linq.Expressions.Expression<Func<Appointment, object>>[]>()))
             .ReturnsAsync((Appointment a,
                 System.Linq.Expressions.Expression<Func<Appointment, object>>[] _) => a);
-        _uow.Setup(u => u.SaveAsync())
-            .ThrowsAsync(new ConcurrencyConflictException("duplicate key", new Exception("2601")));
+        _commitFailure = new ConcurrencyConflictException("duplicate key", new Exception("2601"));
 
         var result = await _sut.Create(MakeRequestDTO());
 
         result.Success.Should().BeFalse();
         result.Error.Should().Be("This time slot is no longer available");
         _notifications.Verify(n => n.PublishAsync(It.IsAny<string>(), It.IsAny<string>()), Times.Never);
+    }
+
+    // =========================
+    // CREATE — THE WORKER'S LOCK
+    // =========================
+
+    // Records which locks were held each time the worker's calendar was read
+    // for overlaps and each time a booking was staged.
+    private (List<string?> CalendarReads, List<string?> Inserts) RecordWhatIsHeld()
+    {
+        var calendarReads = new List<string?>();
+        var inserts = new List<string?>();
+        string? Held() => _heldLocks is null ? null : string.Join(",", _heldLocks.Order());
+
+        _appointmentRepo
+            .Setup(r => r.GetByWorker(It.IsAny<int>()))
+            .Callback(() => calendarReads.Add(Held()))
+            .ReturnsAsync([]);
+        _appointmentRepo
+            .Setup(r => r.AddAsync(
+                It.IsAny<Appointment>(),
+                It.IsAny<System.Linq.Expressions.Expression<Func<Appointment, object>>[]>()))
+            .Callback(() => inserts.Add(Held()))
+            .ReturnsAsync((Appointment a,
+                System.Linq.Expressions.Expression<Func<Appointment, object>>[] _) => a);
+        _appointmentRepo
+            .Setup(r => r.Update(
+                It.IsAny<Appointment>(),
+                It.IsAny<System.Linq.Expressions.Expression<Func<Appointment, object>>[]>()))
+            .Callback(() => inserts.Add(Held()));
+
+        return (calendarReads, inserts);
+    }
+
+    [Fact]
+    public async Task Create_ReadsTheCalendarAndInsertsWhileHoldingTheWorkersLock()
+    {
+        // The overlap read and the insert used to run back to back with
+        // nothing held, so a 60-minute booking at 10:00 and a 30-minute one
+        // at 10:30, sent together, both read "free" and both landed — the
+        // unique key only catches two bookings at the same start time. Both
+        // must now happen inside one hold of the worker's lock.
+        var (calendarReads, inserts) = RecordWhatIsHeld();
+
+        var result = await _sut.Create(MakeRequestDTO());
+
+        result.Success.Should().BeTrue();
+        calendarReads.Should().NotBeEmpty().And.OnlyContain(held => held == "appointments:worker:1");
+        inserts.Should().Equal("appointments:worker:1");
+        ShouldHaveBeenWrittenUnderLock("appointments:worker:1");
+    }
+
+    [Fact]
+    public async Task Create_WhenTheWorkersLockCannotBeTaken_LetsTheConflictThroughAs409()
+    {
+        // A lock that never came says nothing about the slot, so it must not
+        // be answered "This time slot is no longer available" like a refused
+        // insert. It reaches the global handler, which answers 409 "try
+        // again" (see GlobalExceptionHandlerTests).
+        _lockFailure = new ConcurrencyConflictException("lock timed out") { LockNotAcquired = true };
+
+        var act = () => _sut.Create(MakeRequestDTO());
+
+        (await act.Should().ThrowAsync<ConcurrencyConflictException>())
+            .Which.LockNotAcquired.Should().BeTrue();
+        ShouldHaveStagedNothing();
+        _notifications.Verify(n => n.PublishAsync(It.IsAny<string>(), It.IsAny<string>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task Create_ReturnsTheIdTheCommitAssigned()
+    {
+        // The id is generated by the database when the lock's transaction
+        // commits, after the operation returns, so the response must be
+        // mapped from the entity afterwards rather than inside the lock.
+        Appointment? staged = null;
+        _appointmentRepo
+            .Setup(r => r.AddAsync(
+                It.IsAny<Appointment>(),
+                It.IsAny<System.Linq.Expressions.Expression<Func<Appointment, object>>[]>()))
+            .Callback((Appointment a, System.Linq.Expressions.Expression<Func<Appointment, object>>[] _) => staged = a)
+            .ReturnsAsync((Appointment a,
+                System.Linq.Expressions.Expression<Func<Appointment, object>>[] _) => a);
+        _uow.Setup(u => u.RunLockedAsync(
+                It.IsAny<IReadOnlyCollection<string>>(),
+                It.IsAny<Func<Task<Result<Appointment>>>>(),
+                It.IsAny<CancellationToken>()))
+            .Returns(async (IReadOnlyCollection<string> _, Func<Task<Result<Appointment>>> op, CancellationToken _) =>
+            {
+                var outcome = await op();
+                staged!.Id = 501; // what SaveChanges does at the commit
+                return outcome;
+            });
+
+        var result = await _sut.Create(MakeRequestDTO());
+
+        result.Data!.Id.Should().Be(501);
     }
 
     // =========================
@@ -377,12 +541,7 @@ public class AppointmentsServiceTests
         // Assert — the overlapping booking is rejected, nothing persisted.
         result.Success.Should().BeFalse();
         result.Error.Should().Be("This time slot is no longer available");
-        _appointmentRepo.Verify(r =>
-            r.AddAsync(
-                It.IsAny<Appointment>(),
-                It.IsAny<System.Linq.Expressions.Expression<Func<Appointment, object>>[]>()),
-            Times.Never);
-        _uow.Verify(u => u.SaveAsync(), Times.Never);
+        ShouldHaveStagedNothing();
     }
 
     [Fact]
@@ -402,7 +561,7 @@ public class AppointmentsServiceTests
 
         // Assert
         result.Success.Should().BeFalse();
-        _uow.Verify(u => u.SaveAsync(), Times.Never);
+        ShouldHaveStagedNothing();
     }
 
     [Fact]
@@ -423,7 +582,7 @@ public class AppointmentsServiceTests
 
         // Assert — touching boundaries do not overlap.
         result.Success.Should().BeTrue();
-        _uow.Verify(u => u.SaveAsync(), Times.Once);
+        ShouldHaveBeenWrittenUnderLock("appointments:worker:1");
     }
 
     [Fact]
@@ -444,7 +603,7 @@ public class AppointmentsServiceTests
 
         // Assert
         result.Success.Should().BeTrue();
-        _uow.Verify(u => u.SaveAsync(), Times.Once);
+        ShouldHaveBeenWrittenUnderLock("appointments:worker:1");
     }
 
     // =========================
@@ -481,7 +640,8 @@ public class AppointmentsServiceTests
                 It.Is<Appointment>(a => a.RecurrenceId == result.Data.RecurrenceId),
                 It.IsAny<System.Linq.Expressions.Expression<Func<Appointment, object>>[]>()),
             Times.Exactly(3));
-        _uow.Verify(u => u.SaveAsync(), Times.Once);
+        // One lock for the whole series, not one per week.
+        ShouldHaveBeenWrittenUnderLock("appointments:worker:1");
     }
 
     [Fact]
@@ -550,7 +710,7 @@ public class AppointmentsServiceTests
         // Assert
         result.Success.Should().BeFalse();
         result.Error.Should().Be("All occurrences conflict with existing appointments");
-        _uow.Verify(u => u.SaveAsync(), Times.Never);
+        ShouldHaveStagedNothing();
     }
 
     [Fact]
@@ -566,8 +726,7 @@ public class AppointmentsServiceTests
                 It.IsAny<System.Linq.Expressions.Expression<Func<Appointment, object>>[]>()))
             .ReturnsAsync((Appointment a,
                 System.Linq.Expressions.Expression<Func<Appointment, object>>[] _) => a);
-        _uow.Setup(u => u.SaveAsync())
-            .ThrowsAsync(new ConcurrencyConflictException("duplicate key", new Exception("2601")));
+        _commitFailure = new ConcurrencyConflictException("duplicate key", new Exception("2601"));
 
         var result = await _sut.CreateRecurring(dto);
 
@@ -575,6 +734,62 @@ public class AppointmentsServiceTests
         result.Error.Should().Contain("just booked by someone else").And.Contain("nothing was booked");
         // Nothing was stored, so nothing is announced.
         _notifications.Verify(n => n.PublishAsync(It.IsAny<string>(), It.IsAny<string>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task CreateRecurring_ChecksEveryWeekAndInsertsUnderOneHoldOfTheWorkersLock()
+    {
+        // A booking slipped in between two weekly checks is the same race as
+        // in Create, so the lock is held from the first check to the commit.
+        var (calendarReads, inserts) = RecordWhatIsHeld();
+
+        var result = await _sut.CreateRecurring(MakeRecurringRequestDTO(repeatWeeks: 3));
+
+        result.Success.Should().BeTrue();
+        calendarReads.Should().HaveCount(3).And.OnlyContain(held => held == "appointments:worker:1");
+        inserts.Should().HaveCount(3).And.OnlyContain(held => held == "appointments:worker:1");
+        ShouldHaveBeenWrittenUnderLock("appointments:worker:1");
+    }
+
+    [Fact]
+    public async Task CreateRecurring_LoadsTheWorkerCustomerAndServiceInsideTheLock()
+    {
+        // The lock starts each attempt from an empty change tracker. An entity
+        // read before it and attached to an occurrence inside it would be
+        // inserted as a new row (an IDENTITY_INSERT failure on Workers).
+        var loadedUnder = new List<string?>();
+        string? Held() => _heldLocks is null ? null : string.Join(",", _heldLocks);
+        _workerRepo
+            .Setup(r => r.GetByIdAsync(1, It.IsAny<System.Linq.Expressions.Expression<Func<Worker, object>>[]>()))
+            .Callback(() => loadedUnder.Add(Held()))
+            .ReturnsAsync(new Worker { Id = 1, Name = "John Barber" });
+        _customerRepo
+            .Setup(r => r.GetByIdAsync(1, It.IsAny<System.Linq.Expressions.Expression<Func<Customer, object>>[]>()))
+            .Callback(() => loadedUnder.Add(Held()))
+            .ReturnsAsync(new Customer { Id = 1, Name = "Jane Doe" });
+        _appointmentRepo
+            .Setup(r => r.AddAsync(
+                It.IsAny<Appointment>(),
+                It.IsAny<System.Linq.Expressions.Expression<Func<Appointment, object>>[]>()))
+            .ReturnsAsync((Appointment a,
+                System.Linq.Expressions.Expression<Func<Appointment, object>>[] _) => a);
+
+        var result = await _sut.CreateRecurring(MakeRecurringRequestDTO(repeatWeeks: 2));
+
+        result.Success.Should().BeTrue();
+        loadedUnder.Should().Equal("appointments:worker:1", "appointments:worker:1");
+    }
+
+    [Fact]
+    public async Task CreateRecurring_WhenTheWorkersLockCannotBeTaken_LetsTheConflictThroughAs409()
+    {
+        _lockFailure = new ConcurrencyConflictException("lock timed out") { LockNotAcquired = true };
+
+        var act = () => _sut.CreateRecurring(MakeRecurringRequestDTO());
+
+        (await act.Should().ThrowAsync<ConcurrencyConflictException>())
+            .Which.LockNotAcquired.Should().BeTrue();
+        ShouldHaveStagedNothing();
     }
 
     [Theory]
@@ -721,7 +936,7 @@ public class AppointmentsServiceTests
                 It.IsAny<System.Linq.Expressions.Expression<Func<Appointment, object>>[]>()),
             Times.Once);
 
-        _uow.Verify(u => u.SaveAsync(), Times.Once);
+        ShouldHaveBeenWrittenUnderLock("appointments:worker:1");
     }
 
     [Fact]
@@ -807,13 +1022,17 @@ public class AppointmentsServiceTests
         SetupExistingAppointment("14:00", 30); // sets GetByWorker to [#99]
         var dto = MakeRequestDTO(scheduledFor: DateTime.Parse("2026-07-10T14:00:00"));
 
+        var originalTime = entity.ScheduledFor;
+
         // Act
         var result = await _sut.Update(1, dto, canChangeStatus: true);
 
         // Assert
         result.Success.Should().BeFalse();
         result.Error.Should().Be("This time slot is no longer available");
-        _uow.Verify(u => u.SaveAsync(), Times.Never);
+        ShouldHaveStagedNothing();
+        // Not even through the tracked entity: it is saved if it was edited.
+        entity.ScheduledFor.Should().Be(originalTime);
     }
 
     [Fact]
@@ -839,7 +1058,116 @@ public class AppointmentsServiceTests
 
         // Assert
         result.Success.Should().BeTrue();
-        _uow.Verify(u => u.SaveAsync(), Times.Once);
+        ShouldHaveBeenWrittenUnderLock("appointments:worker:1");
+    }
+
+    [Fact]
+    public async Task Update_ReadsTheCalendarAndWritesWhileHoldingTheWorkersLock()
+    {
+        // A reschedule is the same check-then-write as a booking, and raced
+        // the same way: two bookings moved onto overlapping times of one
+        // worker both found the time free.
+        var (calendarReads, writes) = RecordWhatIsHeld();
+        var entity = MakeAppointment(1, Status.Scheduled, DateTime.Parse("2026-07-10T14:00:00"));
+        _appointmentRepo
+            .Setup(r => r.GetByIdAsync(
+                1,
+                It.IsAny<System.Linq.Expressions.Expression<Func<Appointment, object>>[]>()))
+            .ReturnsAsync(entity);
+
+        var result = await _sut.Update(
+            1, MakeRequestDTO(scheduledFor: DateTime.Parse("2026-07-10T16:00:00")), canChangeStatus: true);
+
+        result.Success.Should().BeTrue();
+        calendarReads.Should().NotBeEmpty().And.OnlyContain(held => held == "appointments:worker:1");
+        writes.Should().Equal("appointments:worker:1");
+        ShouldHaveBeenWrittenUnderLock("appointments:worker:1");
+    }
+
+    [Fact]
+    public async Task Update_MovingTheBookingToAnotherWorker_LocksBothWorkers()
+    {
+        var entity = MakeAppointment(1, Status.Scheduled, DateTime.Parse("2026-07-10T14:00:00"));
+        _appointmentRepo
+            .Setup(r => r.GetByIdAsync(
+                1,
+                It.IsAny<System.Linq.Expressions.Expression<Func<Appointment, object>>[]>()))
+            .ReturnsAsync(entity);
+        var dto = MakeRequestDTO(scheduledFor: entity.ScheduledFor);
+        dto.WorkerId = 2;
+
+        var result = await _sut.Update(1, dto, canChangeStatus: true);
+
+        result.Success.Should().BeTrue();
+        _locksTaken.Should().BeEquivalentTo("appointments:worker:1", "appointments:worker:2");
+    }
+
+    [Fact]
+    public async Task Update_WhenTheBookingChangedWorkerBeforeTheLock_ReturnsAConflictAndWritesNothing()
+    {
+        // Read with worker 1, but by the time the lock on worker 1 was granted
+        // another request had moved it to worker 2, whose calendar this
+        // request does not hold.
+        _appointmentRepo
+            .SetupSequence(r => r.GetByIdAsync(
+                1,
+                It.IsAny<System.Linq.Expressions.Expression<Func<Appointment, object>>[]>()))
+            .ReturnsAsync(MakeAppointment(1, Status.Scheduled, DateTime.Parse("2026-07-10T14:00:00")))
+            .ReturnsAsync(() =>
+            {
+                var moved = MakeAppointment(1, Status.Scheduled, DateTime.Parse("2026-07-10T14:00:00"));
+                moved.WorkerId = 2;
+                return moved;
+            });
+
+        var act = () => _sut.Update(
+            1, MakeRequestDTO(scheduledFor: DateTime.Parse("2026-07-10T16:00:00")), canChangeStatus: true);
+
+        (await act.Should().ThrowAsync<ConcurrencyConflictException>())
+            .Which.LockNotAcquired.Should().BeFalse();
+        ShouldHaveStagedNothing();
+    }
+
+    [Fact]
+    public async Task Update_WhenTheWorkersLockCannotBeTaken_LetsTheConflictThroughAs409()
+    {
+        _appointmentRepo
+            .Setup(r => r.GetByIdAsync(
+                1,
+                It.IsAny<System.Linq.Expressions.Expression<Func<Appointment, object>>[]>()))
+            .ReturnsAsync(MakeAppointment(1));
+        _lockFailure = new ConcurrencyConflictException("lock timed out") { LockNotAcquired = true };
+
+        var act = () => _sut.Update(1, MakeRequestDTO(), canChangeStatus: true);
+
+        await act.Should().ThrowAsync<ConcurrencyConflictException>();
+        ShouldHaveStagedNothing();
+    }
+
+    [Fact]
+    public async Task Update_WhenTheNewServiceDoesNotExist_LeavesTheBookingUnedited()
+    {
+        // RunLockedAsync saves whatever is staged when the operation returns,
+        // and a tracked entity counts as staged once edited. The service is
+        // therefore looked up before the body is mapped onto the booking.
+        var entity = MakeAppointment(1, Status.Scheduled, DateTime.Parse("2026-07-10T14:00:00"));
+        _appointmentRepo
+            .Setup(r => r.GetByIdAsync(
+                1,
+                It.IsAny<System.Linq.Expressions.Expression<Func<Appointment, object>>[]>()))
+            .ReturnsAsync(entity);
+        var dto = MakeRequestDTO(Status.OnGoing, DateTime.Parse("2026-07-10T14:00:00"));
+        dto.ServiceId = 404;
+        dto.ExtraDetails = "edited";
+
+        var result = await _sut.Update(1, dto, canChangeStatus: true);
+
+        result.Success.Should().BeFalse();
+        result.Error.Should().Be("Service not found");
+        entity.ServiceId.Should().Be(1);
+        entity.Status.Should().Be(Status.Scheduled);
+        entity.ExtraDetails.Should().NotBe("edited");
+        ShouldHaveStagedNothing();
     }
 
     [Fact]

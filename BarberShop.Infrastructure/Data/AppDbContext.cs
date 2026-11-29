@@ -171,24 +171,24 @@ public class AppDbContext : DbContext
             entity.HasIndex(e => e.WorkerId)
                   .HasDatabaseName("IX_Appointments_WorkerId");
 
-            // At most one active booking per worker per *start time*. The
-            // service reads "is this slot free" and then inserts, and two
-            // simultaneous requests both read free before either writes; for
-            // two requests at the same start time this index makes the second
-            // insert fail. Filtered to the live statuses (0 Scheduled,
-            // 1 OnGoing) so a cancelled or deleted booking releases the slot.
+            // At most one active booking per worker per *start time* — the
+            // backstop, not the main guard. The service reads "is this slot
+            // free" and then inserts, and does both while holding an
+            // application lock on the worker (UnitOfWork.RunLockedAsync), so
+            // two bookings for one worker are checked one after the other.
+            // That lock is what stops overlaps that do not share a start time
+            // — 60 minutes at 10:00 and 30 at 10:30 — which no index can
+            // express.
             //
-            // What it does not guarantee: no overlap. Bookings that collide
-            // without sharing a start time — 60 minutes at 10:00 and 30 at
-            // 10:30 — have different keys, so if they arrive together both
-            // pass the service's overlap check and both insert. That race is
-            // still open; the index narrows it to differently-timed requests,
-            // it does not close it.
+            // This index catches what bypasses the lock: a write path that
+            // does not take it, or a hand-written UPDATE. Filtered to the live
+            // statuses (0 Scheduled, 1 OnGoing) so a cancelled or deleted
+            // booking releases the slot.
             //
-            // A key rather than a serializable transaction: wrapping the
-            // check and the insert took range locks wide enough that
-            // bookings for different times of the same worker deadlocked
-            // each other. A unique index contends only on a real duplicate.
+            // Neither is a serializable transaction around the check and the
+            // insert, which was tried first: its range locks were wide enough
+            // that bookings for different times of the same worker deadlocked
+            // each other.
             entity.HasIndex(e => new { e.WorkerId, e.ScheduledFor })
                   .IsUnique()
                   // Raw SQL, so it names the COLUMN, not the property: Status

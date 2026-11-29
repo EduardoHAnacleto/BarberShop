@@ -202,84 +202,107 @@ public class AppointmentsService : BaseService, IAppointmentsService
             return Result<AppointmentResponseDTO>.Fail(pastError);
         }
 
-        // Double-booking is stopped in two layers, because they catch
-        // different things.
+        // Double-booking is stopped in three layers, because each covers
+        // something the others cannot.
         //
-        // The read below rejects *overlaps* — a 30-minute service at 11:00
-        // blocks 11:15 — which no database key can express. What it cannot do
-        // is stop a race: it used to be a plain read followed by a write, and
-        // at READ COMMITTED two simultaneous requests both saw the slot free
-        // before either inserted, so both were accepted and a barber had two
-        // clients in the same half hour. Spacing the requests by a few
-        // milliseconds hid it, which is why it survived manual testing.
+        // The read inside the lock (HasConflictAsync) rejects *overlaps* — a
+        // 30-minute service at 11:00 blocks 11:15 — which no database key can
+        // express. On its own it cannot stop a race: it used to be a plain
+        // read followed by a write, and at READ COMMITTED two simultaneous
+        // requests both saw the slot free before either inserted, so both
+        // were accepted and a barber had two clients in the same half hour.
+        // Spacing the requests by a few milliseconds hid it, which is why it
+        // survived manual testing.
         //
-        // A unique index on (WorkerId, ScheduledFor) over active bookings
-        // closes the race for the commonest case: two requests for the *same*
-        // worker at the *same* start time — two people clicking the same slot
-        // on the grid. The second insert cannot land, and Infrastructure
-        // translates the duplicate-key error into
+        // The lock closes that race. Every booking write that puts an
+        // appointment on a worker's calendar here — this one, a recurring
+        // series, a reschedule — first takes an exclusive lock on that
+        // worker's calendar (WorkerCalendarLock) and holds it until its write
+        // is committed. A second request for the same worker waits, and reads
+        // the calendar only once the first booking is in it, so a 60-minute
+        // booking at 10:00 and a 30-minute one at 10:30 arriving together can
+        // no longer both pass the read. Bookings for different workers never
+        // wait for each other. That is why the check, the price lookup and the
+        // Add all happen inside the delegate: anything read before the lock
+        // may already be stale by the time it is granted.
+        //
+        // An application lock rather than a serializable transaction around
+        // the same check and insert, which was tried first: its range locks
+        // were taken shared and then both requests wanted them exclusive, so
+        // bookings for *different* times of the same worker deadlocked each
+        // other, and six of eight parallel bookings for free slots were
+        // refused. The application lock is exclusive from the start, so the
+        // second request simply queues behind the first.
+        //
+        // The unique index on (WorkerId, ScheduledFor) over active bookings
+        // stays as the backstop for writers that do not take the lock
+        // (DelayAppointments, a status change that reactivates a booking, a
+        // hand-written SQL fix): two active bookings for the same worker at
+        // the same start time still cannot both land. Infrastructure
+        // translates that duplicate-key error into
         // ConcurrencyConflictException, caught below.
-        //
-        // It does not close the race for overlapping bookings that start at
-        // different times. A 60-minute booking at 10:00 and a 30-minute one at
-        // 10:30, arriving together, both pass the read below, have different
-        // keys, and both insert. The index cannot express "these intervals
-        // overlap", so that gap remains open; closing it needs a lock on the
-        // worker's calendar (or an exclusion check inside the insert), not a
-        // key.
-        //
-        // The key is deliberately narrower than wrapping check and insert in a
-        // serializable transaction, which was tried first: the range locks
-        // were wide enough that bookings for *different* times of the same
-        // worker deadlocked each other, and six of eight parallel bookings
-        // for free slots were refused. A unique key contends only where a
-        // genuine duplicate exists.
-        if (await HasConflictAsync(dto.WorkerId, dto.ServiceId, dto.ScheduledFor))
-        {
-            _logger.LogWarning(
-                "Appointment creation rejected — slot taken for WorkerId {WorkerId} at {ScheduledFor}",
-                dto.WorkerId, dto.ScheduledFor);
-            return Result<AppointmentResponseDTO>.Fail("This time slot is no longer available");
-        }
-
-        // The price is read once, here, and stored on the booking. See
-        // Appointment.ServicePrice for why reports cannot read it live.
-        var service = await _uow.Services.GetByIdAsync(dto.ServiceId);
-        if (service is null)
-        {
-            _logger.LogWarning(
-                "Appointment creation rejected — ServiceId {ServiceId} does not exist",
-                dto.ServiceId);
-            return Result<AppointmentResponseDTO>.Fail("Service not found");
-        }
-
-        var entity = _mapper.Map<Appointment>(dto);
-        entity.ServicePrice = service.Price;
-
-        // A new booking is always Scheduled, whatever the body says. This
-        // endpoint is anonymous, and the status used to be mapped straight
-        // from the request, so anyone could create a booking that was already
-        // Completed — counted as revenue and as a loyalty visit, and open to
-        // a review — without the appointment ever happening. Neither the
-        // booking page nor the admin create form sends anything else.
-        entity.Status = Status.Scheduled;
-
+        Result<Appointment> booking;
         try
         {
-            await _uow.Appointments.AddAsync(entity);
-            await _uow.SaveAsync();
+            booking = await _uow.RunLockedAsync([WorkerCalendarLock(dto.WorkerId)], async () =>
+            {
+                if (await HasConflictAsync(dto.WorkerId, dto.ServiceId, dto.ScheduledFor))
+                {
+                    _logger.LogWarning(
+                        "Appointment creation rejected — slot taken for WorkerId {WorkerId} at {ScheduledFor}",
+                        dto.WorkerId, dto.ScheduledFor);
+                    return Result<Appointment>.Fail("This time slot is no longer available");
+                }
+
+                // The price is read once, here, and stored on the booking. See
+                // Appointment.ServicePrice for why reports cannot read it live.
+                var service = await _uow.Services.GetByIdAsync(dto.ServiceId);
+                if (service is null)
+                {
+                    _logger.LogWarning(
+                        "Appointment creation rejected — ServiceId {ServiceId} does not exist",
+                        dto.ServiceId);
+                    return Result<Appointment>.Fail("Service not found");
+                }
+
+                var created = _mapper.Map<Appointment>(dto);
+                created.ServicePrice = service.Price;
+
+                // A new booking is always Scheduled, whatever the body says.
+                // This endpoint is anonymous, and the status used to be mapped
+                // straight from the request, so anyone could create a booking
+                // that was already Completed — counted as revenue and as a
+                // loyalty visit, and open to a review — without the
+                // appointment ever happening. Neither the booking page nor the
+                // admin create form sends anything else.
+                created.Status = Status.Scheduled;
+
+                await _uow.Appointments.AddAsync(created);
+                return Result<Appointment>.Ok(created);
+            });
         }
-        catch (ConcurrencyConflictException)
+        catch (ConcurrencyConflictException ex) when (!ex.LockNotAcquired)
         {
-            // The index caught what the read could not: someone else booked
-            // this worker at this exact start time in the moment between
-            // them. (An overlapping booking at a different start time would
-            // not be caught here — see the comment above the read.)
+            // The backstop index refused the insert: a writer that does not
+            // take the worker's lock put an active booking at this exact start
+            // time just before the commit.
+            //
+            // A lock that could not be taken in time is deliberately not
+            // caught. It means "busy", not "taken" — the slot may well be
+            // free — so it goes on to the global handler's 409, which tells
+            // the client to try again rather than to pick another time.
             _logger.LogWarning(
                 "Appointment creation lost a race for WorkerId {WorkerId} at {ScheduledFor}",
                 dto.WorkerId, dto.ScheduledFor);
             return Result<AppointmentResponseDTO>.Fail("This time slot is no longer available");
         }
+
+        if (!booking.Success)
+            return Result<AppointmentResponseDTO>.Fail(booking.Error!);
+
+        // The response is mapped from it only below, after RunLockedAsync has
+        // returned: the database assigns the new booking's id at the commit.
+        var entity = booking.Data!;
 
         await InvalidateAndNotifyAsync("appointments", "AppointmentsChanged");
 
@@ -334,82 +357,101 @@ public class AppointmentsService : BaseService, IAppointmentsService
             return Result<RecurringAppointmentResultDTO>.Fail(pastError);
         }
 
-        // Resolved once up front: needed to validate the ids are real and to
-        // attach to every occurrence so the response mapping (WorkerName /
-        // CustomerName / ServiceName) doesn't depend on EF change-tracker
-        // fixup picking them up by accident.
-        var worker = await _uow.Workers.GetByIdAsync(dto.WorkerId);
-        if (worker == null)
-            return Result<RecurringAppointmentResultDTO>.Fail("Worker not found");
-
-        var customer = await _uow.Customers.GetByIdAsync(dto.CustomerId);
-        if (customer == null)
-            return Result<RecurringAppointmentResultDTO>.Fail("Customer not found");
-
-        var service = await _uow.Services.GetByIdAsync(dto.ServiceId);
-        if (service == null)
-            return Result<RecurringAppointmentResultDTO>.Fail("Service not found");
-
         var recurrenceId = Guid.NewGuid();
-        var toCreate = new List<Appointment>();
-        var skipped = new List<DateTime>();
 
-        for (var i = 0; i < dto.RepeatWeeks; i++)
-        {
-            var occurrenceDate = dto.ScheduledFor.AddDays(7 * i);
-
-            if (await HasConflictAsync(dto.WorkerId, dto.ServiceId, occurrenceDate))
-            {
-                skipped.Add(occurrenceDate);
-                continue;
-            }
-
-            toCreate.Add(new Appointment
-            {
-                WorkerId = dto.WorkerId,
-                Worker = worker,
-                CustomerId = dto.CustomerId,
-                Customer = customer,
-                ServiceId = dto.ServiceId,
-                Service = service,
-                ScheduledFor = occurrenceDate,
-                Status = Status.Scheduled,
-                ExtraDetails = dto.ExtraDetails,
-                RecurrenceId = recurrenceId,
-                // Every occurrence is priced at today's price, which is the
-                // price the customer was quoted for the series.
-                ServicePrice = service.Price,
-            });
-        }
-
-        if (toCreate.Count == 0)
-        {
-            _logger.LogWarning(
-                "Recurring appointment creation rejected — every occurrence conflicted for WorkerId {WorkerId}",
-                dto.WorkerId);
-            return Result<RecurringAppointmentResultDTO>.Fail("All occurrences conflict with existing appointments");
-        }
-
+        // One lock for the whole series, held from the first week's check to
+        // the commit of the last week's insert: every occurrence is with the
+        // same worker, and a booking slipped in between two weekly checks is
+        // exactly the race the lock exists to stop. See Create for the rest.
+        Result<SeriesPlan> plan;
         try
         {
-            foreach (var entity in toCreate)
-                await _uow.Appointments.AddAsync(entity);
+            plan = await _uow.RunLockedAsync([WorkerCalendarLock(dto.WorkerId)], async () =>
+            {
+                // Resolved once per attempt, inside the lock: needed to
+                // validate the ids are real and to attach to every occurrence
+                // so the response mapping (WorkerName / CustomerName /
+                // ServiceName) doesn't depend on EF change-tracker fixup
+                // picking them up by accident. Not before the lock either: the
+                // lock starts from an empty change tracker, and an entity
+                // loaded outside it would be inserted as a new row once
+                // attached to an occurrence.
+                var worker = await _uow.Workers.GetByIdAsync(dto.WorkerId);
+                if (worker == null)
+                    return Result<SeriesPlan>.Fail("Worker not found");
 
-            await _uow.SaveAsync();
+                var customer = await _uow.Customers.GetByIdAsync(dto.CustomerId);
+                if (customer == null)
+                    return Result<SeriesPlan>.Fail("Customer not found");
+
+                var service = await _uow.Services.GetByIdAsync(dto.ServiceId);
+                if (service == null)
+                    return Result<SeriesPlan>.Fail("Service not found");
+
+                var toCreate = new List<Appointment>();
+                var skipped = new List<DateTime>();
+
+                for (var i = 0; i < dto.RepeatWeeks; i++)
+                {
+                    var occurrenceDate = dto.ScheduledFor.AddDays(7 * i);
+
+                    if (await HasConflictAsync(dto.WorkerId, dto.ServiceId, occurrenceDate))
+                    {
+                        skipped.Add(occurrenceDate);
+                        continue;
+                    }
+
+                    toCreate.Add(new Appointment
+                    {
+                        WorkerId = dto.WorkerId,
+                        Worker = worker,
+                        CustomerId = dto.CustomerId,
+                        Customer = customer,
+                        ServiceId = dto.ServiceId,
+                        Service = service,
+                        ScheduledFor = occurrenceDate,
+                        Status = Status.Scheduled,
+                        ExtraDetails = dto.ExtraDetails,
+                        RecurrenceId = recurrenceId,
+                        // Every occurrence is priced at today's price, which is
+                        // the price the customer was quoted for the series.
+                        ServicePrice = service.Price,
+                    });
+                }
+
+                if (toCreate.Count == 0)
+                {
+                    _logger.LogWarning(
+                        "Recurring appointment creation rejected — every occurrence conflicted for WorkerId {WorkerId}",
+                        dto.WorkerId);
+                    return Result<SeriesPlan>.Fail("All occurrences conflict with existing appointments");
+                }
+
+                foreach (var entity in toCreate)
+                    await _uow.Appointments.AddAsync(entity);
+
+                return Result<SeriesPlan>.Ok(new SeriesPlan(toCreate, skipped));
+            });
         }
-        catch (ConcurrencyConflictException)
+        catch (ConcurrencyConflictException ex) when (!ex.LockNotAcquired)
         {
-            // Another booking took one of these exact times between the
-            // per-week check above and this insert, and the booking key
-            // refused it. The whole series is one SaveChanges, so nothing was
-            // stored — a retry re-runs the check, which now sees the taken
-            // week and skips it like any other conflict.
+            // The backstop index refused one of these exact times, taken by a
+            // writer that does not hold the worker's lock. The whole series is
+            // one commit, so nothing was stored — a retry re-runs the check,
+            // which now sees the taken week and skips it like any other
+            // conflict. A lock that could not be taken is left to the global
+            // 409, as in Create.
             _logger.LogWarning(
                 "Recurring appointment creation lost a race for WorkerId {WorkerId} starting {ScheduledFor}",
                 dto.WorkerId, dto.ScheduledFor);
             return Result<RecurringAppointmentResultDTO>.Fail(
                 "One of these times was just booked by someone else, so nothing was booked. Please try again.");
         }
+
+        if (!plan.Success)
+            return Result<RecurringAppointmentResultDTO>.Fail(plan.Error!);
+
+        var (toCreate, skipped) = plan.Data!;
 
         await InvalidateAndNotifyAsync("appointments", "AppointmentsChanged");
 
@@ -433,9 +475,24 @@ public class AppointmentsService : BaseService, IAppointmentsService
         });
     }
 
+    // What CreateRecurring's locked delegate hands back: the occurrences it
+    // staged (ids are assigned when the lock's transaction commits) and the
+    // weeks it skipped.
+    private sealed record SeriesPlan(List<Appointment> Created, List<DateTime> Skipped);
+
+    /// <summary>
+    /// The lock a write takes before it reads a worker's calendar to decide
+    /// whether a booking fits, and holds until that booking is committed.
+    /// One key per worker, so bookings with different barbers never wait for
+    /// each other. See the comment in Create.
+    /// </summary>
+    private static string WorkerCalendarLock(int workerId) => $"appointments:worker:{workerId}";
+
     // Returns true when a proposed booking for [scheduledFor, +serviceDuration)
     // overlaps any active (Scheduled/OnGoing) appointment of the same worker.
     // excludeAppointmentId lets an update ignore the row being edited.
+    // Only call it while holding WorkerCalendarLock(workerId): outside the
+    // lock its answer can be out of date before the write it guards lands.
     private async Task<bool> HasConflictAsync(
         int workerId, int serviceId, DateTime scheduledFor, int? excludeAppointmentId = null)
     {
@@ -472,79 +529,130 @@ public class AppointmentsService : BaseService, IAppointmentsService
             "Updating appointment {AppointmentId} to status {Status}",
             id, dto.Status);
 
-        var entity = await _uow.Appointments.GetByIdAsync(id);
+        // Read once before locking, only to learn which worker the booking is
+        // with now. Everything that decides the outcome is read again under
+        // the lock.
+        var current = await _uow.Appointments.GetByIdAsync(id);
 
-        if (entity == null)
+        if (current == null)
         {
             _logger.LogWarning("Appointment {AppointmentId} not found for update", id);
             return Result<AppointmentResponseDTO>.Ok(null);
         }
 
-        // Only when the time actually moves. Admins legitimately update a past
-        // appointment to mark it Completed or No-show, and that must keep
-        // working — what is refused is moving one *into* the past.
-        if (dto.ScheduledFor != entity.ScheduledFor &&
-            PastTimeError(dto.ScheduledFor) is { } pastError)
-        {
-            _logger.LogWarning(
-                "Appointment {AppointmentId} reschedule rejected — {ScheduledFor} is in the past (shop time {Now})",
-                id, dto.ScheduledFor, _clock.Now);
-            return Result<AppointmentResponseDTO>.Fail(pastError);
-        }
+        var lockedWorkerId = current.WorkerId;
+        var statusBefore = current.Status;
 
-        // A reschedule (changed date/time) must not collide with another of the
-        // worker's active bookings. Exclude this appointment so its own current
-        // slot never counts as a conflict against itself.
-        if (dto.ScheduledFor != entity.ScheduledFor &&
-            await HasConflictAsync(dto.WorkerId, dto.ServiceId, dto.ScheduledFor, id))
-        {
-            _logger.LogWarning(
-                "Appointment {AppointmentId} reschedule rejected — slot taken at {ScheduledFor}",
-                id, dto.ScheduledFor);
-            return Result<AppointmentResponseDTO>.Fail("This time slot is no longer available");
-        }
-
-        var previousStatus = entity.Status;
-        var previousServiceId = entity.ServiceId;
-        _mapper.Map(dto, entity);
-
-        // The owning customer may PUT their booking too — /my reschedules
-        // through this endpoint — so the status in the body is only honoured
-        // for an admin or the assigned worker. For anyone else the stored one
-        // stands, which is also what the client portal always sends back.
-        // Ignored rather than refused so a reschedule built from a slightly
-        // stale copy of the booking still goes through.
-        if (!canChangeStatus && entity.Status != previousStatus)
-        {
-            _logger.LogWarning(
-                "Appointment {AppointmentId} update kept status {Status} — the caller asked for {Requested} but may not change it",
-                id, previousStatus, dto.Status);
-            entity.Status = previousStatus;
-        }
-
-        // Moved to a different service, so a different thing is being sold and
-        // the stored price no longer describes it. Left alone otherwise: an
-        // admin editing a status or a time must not silently reprice a booking
-        // the customer already agreed to.
-        if (dto.ServiceId != previousServiceId)
-        {
-            var newService = await _uow.Services.GetByIdAsync(dto.ServiceId);
-            if (newService is null)
+        // A reschedule checks the target worker's calendar and then writes
+        // to it, the same check-then-write Create does, and it races the same
+        // way: two requests moving bookings onto overlapping times of one
+        // worker both found the slot free. So it takes that worker's lock.
+        // When the booking moves to another worker, both workers are locked;
+        // RunLockedAsync takes the keys in one fixed order, so a move from A
+        // to B and one from B to A cannot each hold one and wait for the
+        // other.
+        var outcome = await _uow.RunLockedAsync(
+            [WorkerCalendarLock(lockedWorkerId), WorkerCalendarLock(dto.WorkerId)],
+            async () =>
             {
-                _logger.LogWarning(
-                    "Appointment update rejected — ServiceId {ServiceId} does not exist",
-                    dto.ServiceId);
-                return Result<AppointmentResponseDTO>.Fail("Service not found");
-            }
+                var entity = await _uow.Appointments.GetByIdAsync(id);
 
-            entity.ServicePrice = newService.Price;
+                if (entity == null)
+                    return Result<Appointment?>.Ok(null);
+
+                // Someone moved this booking to another worker between the
+                // read above and the lock, so the calendar it is on now is one
+                // this request does not hold. Answered as the conflict it is
+                // — the global handler's 409 says to refresh and try again —
+                // rather than guessed at.
+                if (entity.WorkerId != lockedWorkerId)
+                    throw new ConcurrencyConflictException(
+                        $"Appointment {id} moved from worker {lockedWorkerId} to {entity.WorkerId} while this update waited for its lock.");
+
+                // Only when the time actually moves. Admins legitimately update
+                // a past appointment to mark it Completed or No-show, and that
+                // must keep working — what is refused is moving one *into* the
+                // past.
+                if (dto.ScheduledFor != entity.ScheduledFor &&
+                    PastTimeError(dto.ScheduledFor) is { } pastError)
+                {
+                    _logger.LogWarning(
+                        "Appointment {AppointmentId} reschedule rejected — {ScheduledFor} is in the past (shop time {Now})",
+                        id, dto.ScheduledFor, _clock.Now);
+                    return Result<Appointment?>.Fail(pastError);
+                }
+
+                // A reschedule (changed date/time) must not collide with
+                // another of the worker's active bookings. Exclude this
+                // appointment so its own current slot never counts as a
+                // conflict against itself.
+                if (dto.ScheduledFor != entity.ScheduledFor &&
+                    await HasConflictAsync(dto.WorkerId, dto.ServiceId, dto.ScheduledFor, id))
+                {
+                    _logger.LogWarning(
+                        "Appointment {AppointmentId} reschedule rejected — slot taken at {ScheduledFor}",
+                        id, dto.ScheduledFor);
+                    return Result<Appointment?>.Fail("This time slot is no longer available");
+                }
+
+                // Looked up before anything is mapped onto the tracked entity:
+                // a refusal from here must not leave a half-edited booking
+                // staged, since whatever is staged when the delegate returns
+                // is saved.
+                Service? newService = null;
+                if (dto.ServiceId != entity.ServiceId)
+                {
+                    newService = await _uow.Services.GetByIdAsync(dto.ServiceId);
+                    if (newService is null)
+                    {
+                        _logger.LogWarning(
+                            "Appointment update rejected — ServiceId {ServiceId} does not exist",
+                            dto.ServiceId);
+                        return Result<Appointment?>.Fail("Service not found");
+                    }
+                }
+
+                var previousStatus = entity.Status;
+                _mapper.Map(dto, entity);
+
+                // The owning customer may PUT their booking too — /my
+                // reschedules through this endpoint — so the status in the
+                // body is only honoured for an admin or the assigned worker.
+                // For anyone else the stored one stands, which is also what
+                // the client portal always sends back. Ignored rather than
+                // refused so a reschedule built from a slightly stale copy of
+                // the booking still goes through.
+                if (!canChangeStatus && entity.Status != previousStatus)
+                {
+                    _logger.LogWarning(
+                        "Appointment {AppointmentId} update kept status {Status} — the caller asked for {Requested} but may not change it",
+                        id, previousStatus, dto.Status);
+                    entity.Status = previousStatus;
+                }
+
+                // Moved to a different service, so a different thing is being
+                // sold and the stored price no longer describes it. Left alone
+                // otherwise: an admin editing a status or a time must not
+                // silently reprice a booking the customer already agreed to.
+                if (newService is not null)
+                    entity.ServicePrice = newService.Price;
+
+                if (entity.Status == Status.Completed && entity.CompletedAt == null)
+                    entity.CompletedAt = DateTime.UtcNow;
+
+                _uow.Appointments.Update(entity);
+                return Result<Appointment?>.Ok(entity);
+            });
+
+        if (!outcome.Success)
+            return Result<AppointmentResponseDTO>.Fail(outcome.Error!);
+
+        if (outcome.Data is not { } entity)
+        {
+            _logger.LogWarning("Appointment {AppointmentId} not found for update", id);
+            return Result<AppointmentResponseDTO>.Ok(null);
         }
 
-        if (entity.Status == Status.Completed && entity.CompletedAt == null)
-            entity.CompletedAt = DateTime.UtcNow;
-
-        _uow.Appointments.Update(entity);
-        await _uow.SaveAsync();
         await InvalidateAndNotifyAsync("appointments", "AppointmentsChanged");
 
         stopwatch.Stop();
@@ -555,7 +663,7 @@ public class AppointmentsService : BaseService, IAppointmentsService
 
         _logger.LogInformation(
             "Appointment {AppointmentId} updated from {PreviousStatus} to {NewStatus} in {ElapsedMs}ms",
-            id, previousStatus, entity.Status, stopwatch.Elapsed.TotalMilliseconds);
+            id, statusBefore, entity.Status, stopwatch.Elapsed.TotalMilliseconds);
 
         return Result<AppointmentResponseDTO>.Ok(_mapper.Map<AppointmentResponseDTO>(entity));
     }

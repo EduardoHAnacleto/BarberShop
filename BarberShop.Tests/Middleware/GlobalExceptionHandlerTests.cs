@@ -38,6 +38,19 @@ public class GlobalExceptionHandlerTests
     }
 
     [Fact]
+    public async Task ALockThatCouldNotBeTaken_IsThe409Too()
+    {
+        // What UnitOfWork.RunLockedAsync throws when a booking waited out the
+        // worker's lock. The booking path lets it through rather than calling
+        // the slot taken, so this is the answer the client gets.
+        var (status, error) = await HandleAsync(
+            new ConcurrencyConflictException("lock timed out") { LockNotAcquired = true });
+
+        status.Should().Be(StatusCodes.Status409Conflict);
+        error.Should().Contain("try again");
+    }
+
+    [Fact]
     public async Task InvalidOperation_IsStill409_WithTheGenericMessage()
     {
         var (status, error) = await HandleAsync(new InvalidOperationException("boom"));

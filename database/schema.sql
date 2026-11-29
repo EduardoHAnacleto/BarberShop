@@ -428,21 +428,22 @@ GO
 -- ---------------------------------------------------------------------------
 -- At most one active booking per worker per start time.
 --
--- AppointmentsService reads "is this slot free" and then inserts, and two
--- simultaneous requests both read free before either writes. For two
--- requests at the same start time this index makes the second insert fail.
--- Filtered to the live statuses so a cancelled (3) or deleted (4) booking
--- releases the slot.
+-- The backstop, not the main guard. AppointmentsService reads "is this
+-- slot free" and then inserts, and it does both while holding an
+-- application lock on the worker (sp_getapplock, see
+-- UnitOfWork.RunLockedAsync), so two bookings for one worker are checked
+-- one after the other and cannot both pass. That is what stops overlaps
+-- (60 minutes at 10:00, 30 at 10:30), which no index can express.
 --
--- It does not prevent overlaps. Bookings that collide without sharing a
--- start time (60 minutes at 10:00, 30 at 10:30) have different keys, so
--- if they arrive together both pass the service's overlap check and both
--- insert. That race is still open; this index narrows it, it does not
--- close it.
+-- This index catches what bypasses the lock: a write path that does not
+-- take it (moving bookings in bulk, reactivating a cancelled one) or a
+-- hand-written UPDATE. Two active bookings for the same worker at the same
+-- start time still cannot both land. Filtered to the live statuses so a
+-- cancelled (3) or deleted (4) booking releases the slot.
 --
--- A unique key rather than a serializable transaction: wrapping the check
--- and the insert took range locks wide enough that bookings for different
--- times of the same worker deadlocked each other.
+-- Neither is a serializable transaction around the check and the insert,
+-- which was tried first: its range locks were wide enough that bookings for
+-- different times of the same worker deadlocked each other.
 --
 -- A database that already holds two active bookings for the same worker and
 -- start time (the race this index exists to stop) cannot take the index, and

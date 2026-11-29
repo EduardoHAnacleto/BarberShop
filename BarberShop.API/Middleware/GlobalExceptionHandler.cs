@@ -35,11 +35,13 @@ public class GlobalExceptionHandler : IExceptionHandler
             // UnitOfWork.SaveAsync throws this when SQL Server rejects a
             // write because another request got there first: the booking key
             // refusing a duplicate slot, a deadlock victim, an update
-            // conflict. Only AppointmentsService.Create and CreateRecurring
-            // catch it themselves; everywhere else (Update, ChangeStatus,
-            // DelayAppointments, ...) it used to fall through to a 500,
-            // which tells the client the server is broken when the right
-            // answer is "look again and retry".
+            // conflict. UnitOfWork.RunLockedAsync also throws it when the
+            // lock it waits for never comes. Only AppointmentsService.Create
+            // and CreateRecurring catch it themselves, and not that last
+            // kind; everywhere else (Update, ChangeStatus, DelayAppointments,
+            // ...) it used to fall through to a 500, which tells the client
+            // the server is broken when the right answer is "look again and
+            // retry".
             ConcurrencyConflictException => HttpStatusCode.Conflict,
             ArgumentException => HttpStatusCode.BadRequest,
             UnauthorizedAccessException => HttpStatusCode.Unauthorized,
