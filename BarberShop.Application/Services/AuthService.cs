@@ -140,8 +140,13 @@ public class AuthService : IAuthService
             // the "Remove lockout" button, which keys off that field, could
             // never appear. Only invalidate on the transition, not on every
             // failed password.
+            //
+            // Best-effort, like every invalidation after a commit here: the
+            // lockout is already saved. A Redis outage used to escape from
+            // here as a 500 — on the login endpoint, where the client cannot
+            // tell "server broken" from "wrong password".
             if (user.FailedLoginAttempts >= 5)
-                await _redis.InvalidateByPrefixAsync("users");
+                await InvalidateAfterCommitAsync("users");
 
             _loginFailed.Add(1, new TagList { { "reason", "wrong_password" } });
             _logger.LogWarning(
@@ -161,8 +166,12 @@ public class AuthService : IAuthService
         _uow.Users.Update(user);
         await _uow.SaveAsync();
 
+        // Best-effort for the same reason: the cleared lockout is committed,
+        // and a Redis outage used to turn a correct password into a 500 — the
+        // user could not sign in at all while the cache was down, for the
+        // sake of a list only the admin page reads.
         if (hadLockState)
-            await _redis.InvalidateByPrefixAsync("users");
+            await InvalidateAfterCommitAsync("users");
 
         // RememberMe now governs the token's own lifetime as well as how long
         // the frontend persists the cookie. Revocation still runs through

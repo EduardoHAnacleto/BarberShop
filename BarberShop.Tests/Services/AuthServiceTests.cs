@@ -331,6 +331,48 @@ public class AuthServiceTests
             DateTime.UtcNow.AddMinutes(15), TimeSpan.FromSeconds(5));
     }
 
+    private void SetupRedisDown() =>
+        _redis.Setup(r => r.InvalidateByPrefixAsync(It.IsAny<string>()))
+            .ThrowsAsync(new StackExchange.Redis.RedisConnectionException(
+                StackExchange.Redis.ConnectionFailureType.UnableToConnect, "redis is down"));
+
+    [Fact]
+    public async Task LoginAsync_WhenRedisIsDownAsTheAccountLocks_StillAnswersInvalidCredentials()
+    {
+        // The fifth wrong password locks the account and clears the cached
+        // users list. With Redis unreachable that call threw, and the login
+        // endpoint answered 500 instead of "Invalid credentials".
+        var user = MakeUser(failedAttempts: 4);
+        _userRepo.Setup(r => r.GetByEmailAsync("john@barbershop.com")).ReturnsAsync(user);
+        SetupRedisDown();
+
+        var result = await _sut.LoginAsync(MakeLoginDTO(password: "wrongpassword"));
+
+        result.Success.Should().BeFalse();
+        result.Error.Should().Be("Invalid credentials");
+        user.LockoutEnd.Should().NotBeNull();
+        _uow.Verify(u => u.SaveAsync(), Times.Once);
+        _redis.Verify(r => r.InvalidateByPrefixAsync("users"), Times.Once);
+    }
+
+    [Fact]
+    public async Task LoginAsync_WhenRedisIsDownAsALockoutClears_StillSignsIn()
+    {
+        // A correct password after earlier failures resets the counter and
+        // clears the cached list. A Redis outage there kept the user out
+        // entirely, with a 500, although the password was right.
+        var user = MakeUser(failedAttempts: 2);
+        _userRepo.Setup(r => r.GetByEmailAsync("john@barbershop.com")).ReturnsAsync(user);
+        SetupRedisDown();
+
+        var result = await _sut.LoginAsync(MakeLoginDTO());
+
+        result.Success.Should().BeTrue();
+        result.Data!.Token.Should().NotBeNullOrEmpty();
+        user.FailedLoginAttempts.Should().Be(0);
+        _redis.Verify(r => r.InvalidateByPrefixAsync("users"), Times.Once);
+    }
+
     // =========================
     // LOGOUT
     // =========================
