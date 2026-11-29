@@ -7,6 +7,7 @@ using BarberShop.Tests.Helpers;
 using FluentAssertions;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
+using System.Text.Json;
 
 namespace BarberShop.Tests.Services;
 
@@ -282,6 +283,81 @@ public class CustomersServiceTests
         // Assert
         existing.LastUpdatedAt.Should().NotBeNull();
         existing.LastUpdatedAt.Should().BeCloseTo(DateTime.UtcNow, TimeSpan.FromSeconds(5));
+    }
+
+    // =========================
+    // UPDATE — AN OMITTED DATE OF BIRTH
+    // =========================
+    // CustomerDTO.DateOfBirth defaulted to DateTime.MinValue and the mapping
+    // copied it, so a body without one wrote 0001-01-01 over the customer's.
+    // The client portal's profile form (PUT /api/customers/me) has no date
+    // of birth, so every profile save wiped it. Built from JSON, as the API
+    // binds it, so "left out" is what the portal really sends.
+
+    private static readonly DateTime Born = new(1990, 1, 1);
+
+    private static CustomerDTO FromJson(string json) =>
+        JsonSerializer.Deserialize<CustomerDTO>(
+            json, new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
+
+    private Customer SetupExistingCustomer()
+    {
+        var existing = MakeCustomer(1);
+        existing.DateOfBirth = Born;
+        _customerRepo
+            .Setup(r => r.GetByIdAsync(
+                1,
+                It.IsAny<System.Linq.Expressions.Expression<Func<Customer, object>>[]>()))
+            .ReturnsAsync(existing);
+        return existing;
+    }
+
+    [Fact]
+    public async Task Update_FromThePortalsProfileForm_KeepsTheDateOfBirth()
+    {
+        var existing = SetupExistingCustomer();
+
+        // pages/my.vue saveProfile: name, email and phone, nothing else.
+        await _sut.Update(1, FromJson(
+            """{ "name": "John Renamed", "email": "john@email.com", "phoneNumber": "11999999999" }"""));
+
+        existing.Name.Should().Be("John Renamed");
+        existing.DateOfBirth.Should().Be(Born);
+    }
+
+    [Fact]
+    public async Task Update_WithADateOfBirth_AppliesIt()
+    {
+        var existing = SetupExistingCustomer();
+
+        await _sut.Update(1, FromJson(
+            """{ "name": "John Doe", "dateOfBirth": "1985-06-15T00:00:00" }"""));
+
+        existing.DateOfBirth.Should().Be(new DateTime(1985, 6, 15));
+    }
+
+    [Fact]
+    public async Task Update_WithAnExplicitNullDateOfBirth_ClearsIt()
+    {
+        // Null is a real value ("not given", as registration stores it), so
+        // a body that says it is applied, unlike one that says nothing.
+        var existing = SetupExistingCustomer();
+
+        await _sut.Update(1, FromJson(
+            """{ "name": "John Doe", "dateOfBirth": null }"""));
+
+        existing.DateOfBirth.Should().BeNull();
+    }
+
+    [Fact]
+    public void AnswersCarryTheDateOfBirth_NotWhetherItWasGiven()
+    {
+        // CustomerDTO is also what the customer endpoints answer with.
+        var json = JsonSerializer.Serialize(
+            new CustomerDTO { Name = "John Doe", DateOfBirth = Born },
+            new JsonSerializerOptions(JsonSerializerDefaults.Web));
+
+        json.Should().Contain("\"dateOfBirth\"").And.NotContainEquivalentOf("given");
     }
 
     [Fact]

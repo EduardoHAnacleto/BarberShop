@@ -23,7 +23,13 @@ namespace BarberShop.Application.Services
             // Customer
             CreateMap<Customer, CustomerDTO>();
             CreateMap<CustomerDTO, Customer>()
-                .ForMember(dest => dest.Id, opt => opt.Ignore());
+                .ForMember(dest => dest.Id, opt => opt.Ignore())
+                // Only when the body named it, null included (see
+                // CustomerDTO.DateOfBirth): the portal's profile save never
+                // sends one, and wrote the DTO's default over the customer's.
+                // A create that leaves it out keeps Customer's own default.
+                .ForMember(dest => dest.DateOfBirth,
+                    opt => opt.PreCondition(src => src.DateOfBirthGiven));
 
             // Worker
             CreateMap<Worker, WorkerDTO>();

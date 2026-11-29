@@ -1,10 +1,38 @@
-﻿namespace BarberShop.Application.DTOs;
+﻿using System.Text.Json.Serialization;
+
+namespace BarberShop.Application.DTOs;
 
 public class CustomerDTO
 {
     public int Id { get; set; }
     public string Name { get; set; } = null!;
-    public DateTime? DateOfBirth { get; set; } = DateTime.MinValue!;
+
+    // An update applies the date of birth only when the body names it, so a
+    // body that leaves it out keeps the one on record. It used to default to
+    // DateTime.MinValue, which the mapping then wrote over the customer: the
+    // client portal's profile form (PUT /api/customers/me) has no date of
+    // birth and never sends one, so every profile save wiped it.
+    //
+    // Named, it is applied even as null, which clears it — null is a real
+    // value here (registration stores it for "not given"), so it cannot
+    // stand for "unchanged" as well. Hence a flag that records whether the
+    // body set it, rather than a nullable that means two things. JSON sets
+    // the property only when the member is present.
+    public DateTime? DateOfBirth
+    {
+        get => _dateOfBirth;
+        set
+        {
+            _dateOfBirth = value;
+            DateOfBirthGiven = true;
+        }
+    }
+    private DateTime? _dateOfBirth;
+
+    /// <summary>Whether DateOfBirth was set, by the JSON body or by code.</summary>
+    [JsonIgnore]
+    public bool DateOfBirthGiven { get; private set; }
+
     public string Email { get; set; } = string.Empty;
     public string PhoneNumber { get; set; } = string.Empty;
 }
