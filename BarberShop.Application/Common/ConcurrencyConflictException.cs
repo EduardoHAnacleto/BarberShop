@@ -15,4 +15,20 @@ public sealed class ConcurrencyConflictException : Exception
 {
     public ConcurrencyConflictException(string message, Exception inner)
         : base(message, inner) { }
+
+    public ConcurrencyConflictException(string message)
+        : base(message) { }
+
+    /// <summary>
+    /// True when the operation never got as far as a write:
+    /// IUnitOfWork.RunLockedAsync gave up waiting for its lock because other
+    /// requests held it for the whole timeout.
+    ///
+    /// That says nothing about the thing the caller was after. A refused
+    /// write means "someone else took it" — for a booking, "that slot is
+    /// taken" — but a lock that never came means only "busy, try again": the
+    /// slot may well be free. So a caller that answers a lost write with its
+    /// own message lets this one through, to the generic 409.
+    /// </summary>
+    public bool LockNotAcquired { get; init; }
 }
