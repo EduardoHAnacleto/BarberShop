@@ -386,18 +386,6 @@ IF NOT EXISTS (SELECT * FROM sys.indexes WHERE name = 'IX_Appointments_Scheduled
         ON [dbo].[Appointments] ([AppointmentScheduledFor]);
 GO
 
--- One active booking per worker per start time.
---
--- Enforced here because the application cannot: AppointmentsService reads
--- "is this slot free" and then inserts, and two simultaneous requests both
--- read free before either writes — a barber with two clients in the same
--- half hour. Filtered to the live statuses so a cancelled (3) or deleted (4)
--- booking releases the slot.
---
--- A unique key rather than a serializable transaction: wrapping the check
--- and the insert took range locks wide enough that bookings for different
--- times of the same worker deadlocked each other.
--- Filtered indexes require this SET option; without it CREATE INDEX fails.
 -- ---------------------------------------------------------------------------
 -- Appointments.AppointmentServicePrice — the price charged, stored per booking
 --
@@ -431,9 +419,31 @@ BEGIN
 END
 GO
 
+-- Filtered indexes require this SET option; without it CREATE INDEX fails,
+-- and so does every later INSERT, UPDATE or DELETE on the table once the
+-- index exists. sqlcmd runs with it OFF unless started with -I.
 SET QUOTED_IDENTIFIER ON;
 GO
 
+-- ---------------------------------------------------------------------------
+-- At most one active booking per worker per start time.
+--
+-- AppointmentsService reads "is this slot free" and then inserts, and two
+-- simultaneous requests both read free before either writes. For two
+-- requests at the same start time this index makes the second insert fail.
+-- Filtered to the live statuses so a cancelled (3) or deleted (4) booking
+-- releases the slot.
+--
+-- It does not prevent overlaps. Bookings that collide without sharing a
+-- start time (60 minutes at 10:00, 30 at 10:30) have different keys, so
+-- if they arrive together both pass the service's overlap check and both
+-- insert. That race is still open; this index narrows it, it does not
+-- close it.
+--
+-- A unique key rather than a serializable transaction: wrapping the check
+-- and the insert took range locks wide enough that bookings for different
+-- times of the same worker deadlocked each other.
+-- ---------------------------------------------------------------------------
 IF NOT EXISTS (SELECT * FROM sys.indexes WHERE name = 'UX_Appointments_Worker_ScheduledFor_Active')
     CREATE UNIQUE INDEX [UX_Appointments_Worker_ScheduledFor_Active]
         ON [dbo].[Appointments] ([AppointmentWorkerId], [AppointmentScheduledFor])

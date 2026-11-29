@@ -213,12 +213,22 @@ public class AppointmentsService : BaseService, IAppointmentsService
         // clients in the same half hour. Spacing the requests by a few
         // milliseconds hid it, which is why it survived manual testing.
         //
-        // The race is closed instead by a unique index on
-        // (WorkerId, ScheduledFor) over active bookings — the second insert
-        // simply cannot land, and Infrastructure translates the duplicate-key
-        // error into ConcurrencyConflictException, caught below.
+        // A unique index on (WorkerId, ScheduledFor) over active bookings
+        // closes the race for the commonest case: two requests for the *same*
+        // worker at the *same* start time — two people clicking the same slot
+        // on the grid. The second insert cannot land, and Infrastructure
+        // translates the duplicate-key error into
+        // ConcurrencyConflictException, caught below.
         //
-        // That is deliberately narrower than wrapping check and insert in a
+        // It does not close the race for overlapping bookings that start at
+        // different times. A 60-minute booking at 10:00 and a 30-minute one at
+        // 10:30, arriving together, both pass the read below, have different
+        // keys, and both insert. The index cannot express "these intervals
+        // overlap", so that gap remains open; closing it needs a lock on the
+        // worker's calendar (or an exclusion check inside the insert), not a
+        // key.
+        //
+        // The key is deliberately narrower than wrapping check and insert in a
         // serializable transaction, which was tried first: the range locks
         // were wide enough that bookings for *different* times of the same
         // worker deadlocked each other, and six of eight parallel bookings
@@ -262,7 +272,9 @@ public class AppointmentsService : BaseService, IAppointmentsService
         catch (ConcurrencyConflictException)
         {
             // The index caught what the read could not: someone else booked
-            // this exact slot in the moment between them.
+            // this worker at this exact start time in the moment between
+            // them. (An overlapping booking at a different start time would
+            // not be caught here — see the comment above the read.)
             _logger.LogWarning(
                 "Appointment creation lost a race for WorkerId {WorkerId} at {ScheduledFor}",
                 dto.WorkerId, dto.ScheduledFor);

@@ -171,12 +171,19 @@ public class AppDbContext : DbContext
             entity.HasIndex(e => e.WorkerId)
                   .HasDatabaseName("IX_Appointments_WorkerId");
 
-            // One active booking per worker per start time, enforced by the
-            // database because the application cannot: the service reads
-            // "is this slot free" and then inserts, and two simultaneous
-            // requests both read free before either writes. Filtered to the
-            // live statuses (0 Scheduled, 1 OnGoing) so a cancelled or
-            // deleted booking releases the slot.
+            // At most one active booking per worker per *start time*. The
+            // service reads "is this slot free" and then inserts, and two
+            // simultaneous requests both read free before either writes; for
+            // two requests at the same start time this index makes the second
+            // insert fail. Filtered to the live statuses (0 Scheduled,
+            // 1 OnGoing) so a cancelled or deleted booking releases the slot.
+            //
+            // What it does not guarantee: no overlap. Bookings that collide
+            // without sharing a start time — 60 minutes at 10:00 and 30 at
+            // 10:30 — have different keys, so if they arrive together both
+            // pass the service's overlap check and both insert. That race is
+            // still open; the index narrows it to differently-timed requests,
+            // it does not close it.
             //
             // A key rather than a serializable transaction: wrapping the
             // check and the insert took range locks wide enough that
