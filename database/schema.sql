@@ -443,11 +443,33 @@ GO
 -- A unique key rather than a serializable transaction: wrapping the check
 -- and the insert took range locks wide enough that bookings for different
 -- times of the same worker deadlocked each other.
+--
+-- A database that already holds two active bookings for the same worker and
+-- start time (the race this index exists to stop) cannot take the index, and
+-- CREATE UNIQUE INDEX would fail on the duplicate key. That is checked first
+-- and reported in plain words, and the script stops rather than guess: which
+-- of two customers keeps the slot is the shop's decision, not a script's.
+-- Run it with sqlcmd -b (docker-compose.yml does), or an error here scrolls
+-- past and the rest of the script carries on as if all were well.
 -- ---------------------------------------------------------------------------
 IF NOT EXISTS (SELECT * FROM sys.indexes WHERE name = 'UX_Appointments_Worker_ScheduledFor_Active')
-    CREATE UNIQUE INDEX [UX_Appointments_Worker_ScheduledFor_Active]
-        ON [dbo].[Appointments] ([AppointmentWorkerId], [AppointmentScheduledFor])
-        WHERE [AppointmentStatus] IN (0, 1);
+BEGIN
+    IF EXISTS (
+        SELECT 1
+        FROM [dbo].[Appointments]
+        WHERE [AppointmentStatus] IN (0, 1)
+        GROUP BY [AppointmentWorkerId], [AppointmentScheduledFor]
+        HAVING COUNT(*) > 1)
+    BEGIN
+        RAISERROR(N'Cannot create UX_Appointments_Worker_ScheduledFor_Active: some workers have more than one active (Scheduled or OnGoing) appointment at the same start time. This script will not choose which booking to keep. List them with: SELECT AppointmentWorkerId, AppointmentScheduledFor, COUNT(*) FROM dbo.Appointments WHERE AppointmentStatus IN (0, 1) GROUP BY AppointmentWorkerId, AppointmentScheduledFor HAVING COUNT(*) > 1; then cancel (status 3) or move the extra bookings and run this script again.', 16, 1);
+    END
+    ELSE
+    BEGIN
+        CREATE UNIQUE INDEX [UX_Appointments_Worker_ScheduledFor_Active]
+            ON [dbo].[Appointments] ([AppointmentWorkerId], [AppointmentScheduledFor])
+            WHERE [AppointmentStatus] IN (0, 1);
+    END
+END
 GO
 
 IF NOT EXISTS (SELECT * FROM sys.indexes WHERE name = 'IX_Reviews_WorkerId')

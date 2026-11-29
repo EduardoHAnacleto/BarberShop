@@ -42,6 +42,11 @@ services:
         condition: service_healthy
     volumes:
       - ./database/schema.sql:/schema.sql
+    # -b: stop at the first error and exit non-zero. Without it sqlcmd prints
+    # the error, runs the rest of the script and exits 0, so the api (which
+    # waits for service_completed_successfully) started against a schema that
+    # was missing whatever had failed — the booking key, for one, when the
+    # data already broke it.
     command:
       [
       "/opt/mssql-tools18/bin/sqlcmd",
@@ -50,6 +55,7 @@ services:
       "-P", "${SA_PASSWORD}",
       "-i", "/schema.sql",
       "-C",
+      "-b",
       "-l", "30"
       ]
     environment:
