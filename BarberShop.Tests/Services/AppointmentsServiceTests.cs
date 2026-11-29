@@ -2164,6 +2164,53 @@ public class AppointmentsServiceTests
         _uow.Verify(u => u.SaveAsync(), Times.Once);
     }
 
+    // A booking that has already ended is skipped, as a Completed one always
+    // was: left as it is, not returned, and no waitlist told about it. A
+    // Deleted one used to be cancelled again, its CompletedAt restamped with
+    // now, so it lost when it was really called off.
+    [Theory]
+    [InlineData(Status.Deleted)]
+    [InlineData(Status.Cancelled)]
+    [InlineData(Status.Completed)]
+    public async Task CancelAppointments_SkipsABookingThatHasAlreadyEnded(Status status)
+    {
+        var ended = Booking(1, "14:00", status: status);
+        ended.CompletedAt = EarlierEnding;
+        SetupAppointments(ended);
+
+        var result = await _sut.CancelAppointments([1]);
+
+        result.Success.Should().BeTrue();
+        result.Data.Should().BeEmpty();
+        ended.Status.Should().Be(status);
+        ended.CompletedAt.Should().Be(EarlierEnding);
+        _appointmentRepo.Verify(r =>
+            r.Update(
+                It.IsAny<Appointment>(),
+                It.IsAny<System.Linq.Expressions.Expression<Func<Appointment, object>>[]>()),
+            Times.Never);
+        _waitlist.Verify(w => w.NotifyWaitlistForAsync(It.IsAny<int>(), It.IsAny<DateTime>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task CancelAppointments_WithADeletedBookingInTheBatch_CancelsOnlyTheOthers()
+    {
+        var scheduled = Booking(1, "14:00", workerId: 7);
+        var deleted = Booking(2, "15:00", workerId: 8, status: Status.Deleted);
+        deleted.CompletedAt = EarlierEnding;
+        SetupAppointments(scheduled, deleted);
+
+        var result = await _sut.CancelAppointments([1, 2]);
+
+        result.Data.Should().ContainSingle().Which.Id.Should().Be(1);
+        scheduled.Status.Should().Be(Status.Cancelled);
+        ShouldBeNow(scheduled.CompletedAt);
+        deleted.Status.Should().Be(Status.Deleted);
+        deleted.CompletedAt.Should().Be(EarlierEnding);
+        _waitlist.Verify(w => w.NotifyWaitlistForAsync(7, scheduled.ScheduledFor), Times.Once);
+        _waitlist.Verify(w => w.NotifyWaitlistForAsync(8, It.IsAny<DateTime>()), Times.Never);
+    }
+
     // =========================
     // PAST-TIME GUARD
     // =========================

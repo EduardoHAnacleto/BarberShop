@@ -1237,7 +1237,14 @@ public class AppointmentsService : BaseService, IAppointmentsService
                 continue;
             }
 
-            if (entity.Status == Status.Cancelled || entity.Status == Status.Completed)
+            // Only a booking still on the calendar can be cancelled, as with
+            // the single cancel (Delete). Completed, Cancelled and Deleted
+            // ones have already ended. Deleted used to be let through: the
+            // booking became Cancelled, CompletedAt was restamped with now,
+            // so it lost when it was really called off, it was counted and
+            // returned as cancelled again, and the waitlist was told about a
+            // slot that had been free all along.
+            if (!IsActive(entity.Status))
             {
                 _logger.LogWarning(
                     "Appointment {AppointmentId} skipped in batch cancel — status is {Status}",
