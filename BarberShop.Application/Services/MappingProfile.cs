@@ -62,6 +62,10 @@ namespace BarberShop.Application.Services
                 // may change it. Taking it from the body reset it to the time
                 // of every edit.
                 .ForMember(dest => dest.CreatedAt, opt => opt.Ignore())
+                // Nor the lockout: sign-in sets it and the unlock endpoint
+                // lifts it (see UserRequestDTO). Copied from the body, every
+                // admin edit unlocked the account it saved.
+                .ForMember(dest => dest.LockoutEnd, opt => opt.Ignore())
                 // An omitted IsActive (null) leaves the account as it is,
                 // rather than writing false over it — or true, as the DTO's
                 // old default did, which reactivated a switched-off account

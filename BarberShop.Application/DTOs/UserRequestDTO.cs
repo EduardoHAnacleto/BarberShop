@@ -29,5 +29,13 @@ public class UserRequestDTO
     // the user, so every edit through the admin users form — which never
     // sends it — reset the account's creation date to the moment of the
     // edit. The mapping ignores it as well (see MappingProfile).
-    public DateTime? LockoutEnd { get; set; }
+    //
+    // No LockoutEnd either: the lockout belongs to sign-in. LoginAsync sets
+    // it after five wrong passwords, and the admin lifts it with "Remove
+    // lockout" (POST /api/auth/unlock/{id}, AuthService.UnlockUserAsync),
+    // which also resets the failed-attempt count. It was here and mapped, so
+    // every edit through the admin users form — which never sends it —
+    // cleared the lockout of the account it saved. That was half an unlock
+    // besides: with the count still at five, the next wrong password locked
+    // the account again at once.
 }

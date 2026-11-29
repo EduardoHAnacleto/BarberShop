@@ -761,6 +761,59 @@ public class UsersServiceTests
             .Should().BeCloseTo(DateTime.UtcNow, TimeSpan.FromMinutes(1));
     }
 
+    // =========================
+    // THE LOCKOUT IS NOT A PUT'S TO CHANGE
+    // =========================
+    // UserRequestDTO carried LockoutEnd and the mapping copied it, so every
+    // edit through the admin users form — which never sends it — cleared the
+    // lockout of a locked account, and left the failed-attempt count at five
+    // so the next wrong password locked it again. Sign-in sets the lockout
+    // and the unlock endpoint lifts it; a PUT now does neither.
+
+    private const string AdminFormEdit =
+        """{ "email": "john@barbershop.com", "passwordHash": "", "userRole": 0, "isActive": true }""";
+
+    [Theory]
+    [InlineData(AdminFormEdit)]
+    [InlineData("""{ "email": "john@barbershop.com", "passwordHash": "", "userRole": 0, "isActive": true, "lockoutEnd": null }""")]
+    [InlineData("""{ "email": "john@barbershop.com", "passwordHash": "", "userRole": 0, "isActive": true, "lockoutEnd": "2020-01-01T00:00:00Z" }""")]
+    public async Task Update_LeavesALockedAccountLocked(string body)
+    {
+        var lockedUntil = DateTime.UtcNow.AddMinutes(10);
+        var existing = MakeUser(1);
+        existing.LockoutEnd = lockedUntil;
+        existing.FailedLoginAttempts = 5;
+        SetupUser(existing);
+
+        await _sut.Update(1, FromJson(body));
+
+        existing.LockoutEnd.Should().Be(lockedUntil);
+        existing.FailedLoginAttempts.Should().Be(5);
+    }
+
+    [Fact]
+    public async Task Update_CannotLockAnAccount()
+    {
+        var existing = MakeUser(1);
+        SetupUser(existing);
+
+        await _sut.Update(1, FromJson(
+            """{ "email": "john@barbershop.com", "passwordHash": "", "userRole": 0, "isActive": true, "lockoutEnd": "2099-01-01T00:00:00Z" }"""));
+
+        existing.LockoutEnd.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task Create_NeverMakesALockedAccount()
+    {
+        var added = RecordAddedUsers();
+
+        await _sut.Create(FromJson(
+            """{ "email": "new@barbershop.com", "passwordHash": "password123", "lockoutEnd": "2099-01-01T00:00:00Z" }"""));
+
+        added.Should().ContainSingle().Which.LockoutEnd.Should().BeNull();
+    }
+
     [Fact]
     public async Task Update_WhenUserNotFound_ReturnsSuccessWithNullData()
     {
