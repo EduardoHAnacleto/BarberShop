@@ -1235,6 +1235,39 @@ public class AppointmentsServiceTests
     }
 
     [Fact]
+    public async Task CreateRecurring_WhenTheSeriesStartsInThePast_Fails()
+    {
+        // Two of the three weeks would still be in the future; the series is
+        // refused anyway rather than quietly starting a week late.
+        var dto = MakeRecurringRequestDTO(scheduledFor: _now.AddDays(-1), repeatWeeks: 3);
+
+        var result = await _sut.CreateRecurring(dto);
+
+        result.Success.Should().BeFalse();
+        result.Error.Should().Contain("already passed");
+        _appointmentRepo.Verify(r =>
+            r.AddAsync(
+                It.IsAny<Appointment>(),
+                It.IsAny<System.Linq.Expressions.Expression<Func<Appointment, object>>[]>()),
+            Times.Never);
+        _uow.Verify(u => u.SaveAsync(), Times.Never);
+    }
+
+    [Fact]
+    public async Task CreateRecurring_UsesShopClockNotUtc()
+    {
+        // Same trap as Create: the shop is thirteen hours ahead of UTC, so a
+        // start two hours from now in UTC terms is already gone locally.
+        _now = DateTime.UtcNow.AddHours(13);
+        var dto = MakeRecurringRequestDTO(scheduledFor: DateTime.UtcNow.AddHours(2));
+
+        var result = await _sut.CreateRecurring(dto);
+
+        result.Success.Should().BeFalse();
+        result.Error.Should().Contain("already passed");
+    }
+
+    [Fact]
     public async Task Update_RescheduleIntoThePast_Fails()
     {
         var existing = MakeAppointment(1);

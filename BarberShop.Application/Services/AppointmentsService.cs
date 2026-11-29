@@ -300,6 +300,20 @@ public class AppointmentsService : BaseService, IAppointmentsService
         if (dto.RepeatWeeks < 1 || dto.RepeatWeeks > 12)
             return Result<RecurringAppointmentResultDTO>.Fail("RepeatWeeks must be between 1 and 12");
 
+        // The same guard Create and Update apply; without it a series could
+        // start last week and fill the calendar with bookings that never had
+        // a chance of happening. Only the first occurrence can be in the past
+        // — the rest are later by whole weeks — and a series whose start has
+        // gone by is refused outright rather than silently starting a week
+        // later than the customer asked for.
+        if (PastTimeError(dto.ScheduledFor) is { } pastError)
+        {
+            _logger.LogWarning(
+                "Recurring appointment creation rejected — {ScheduledFor} is in the past (shop time {Now})",
+                dto.ScheduledFor, _clock.Now);
+            return Result<RecurringAppointmentResultDTO>.Fail(pastError);
+        }
+
         // Resolved once up front: needed to validate the ids are real and to
         // attach to every occurrence so the response mapping (WorkerName /
         // CustomerName / ServiceName) doesn't depend on EF change-tracker
