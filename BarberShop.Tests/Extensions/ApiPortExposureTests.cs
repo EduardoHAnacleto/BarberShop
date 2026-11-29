@@ -11,6 +11,11 @@ namespace BarberShop.Tests.Extensions;
 /// address, forges the header, and gets a fresh auth rate-limit bucket per
 /// request. These read the compose files, like SchemaScriptTests, because the
 /// guard is a line in them.
+///
+/// The same holds for every other port the stacks publish, and with less in
+/// the way: SQL Server (sa, and in the standalone file a password written in
+/// the file), Redis with no password, and Prometheus, Loki, Tempo and a
+/// Grafana that signs everyone in as Admin, none of which asks for a login.
 /// </summary>
 public class ApiPortExposureTests
 {
@@ -40,5 +45,46 @@ public class ApiPortExposureTests
             .ToList();
 
         published.Should().Equal("127.0.0.1:8080:8080");
+    }
+
+    // Every "host:container" entry under a service's ports:, by service.
+    private static Dictionary<string, List<string>> PublishedPorts(string composeFile)
+    {
+        var compose = File.ReadAllText(RepoFile(composeFile)).Replace("\r\n", "\n");
+
+        // Only the services: section; the volumes: and configs: sections
+        // below it are indented the same way.
+        var services = Regex.Match(compose, @"(?ms)^services:\n(.*?)(?=^\S|\z)").Groups[1].Value;
+
+        return Regex.Matches(services, @"(?ms)^  (?<name>[\w-]+):\n(?<body>.*?)(?=^  \S|\z)")
+            .Select(service => (
+                Name: service.Groups["name"].Value,
+                Ports: Regex.Match(service.Groups["body"].Value, @"(?m)^    ports:\n((?:^      - .*\n?)+)")))
+            .Where(s => s.Ports.Success)
+            .ToDictionary(
+                s => s.Name,
+                s => Regex.Matches(s.Ports.Groups[1].Value, @"(?m)^      - ""?(?<mapping>[^""\s]+)""?\s*$")
+                    .Select(m => m.Groups["mapping"].Value)
+                    .ToList());
+    }
+
+    [Theory]
+    [InlineData("docker-compose.yml")]
+    [InlineData("docker-compose.standalone.yml")]
+    public void EveryPublishedPort_IsOnLoopbackOnly(string composeFile)
+    {
+        var published = PublishedPorts(composeFile);
+
+        // So that a file the parser cannot read fails here instead of
+        // passing with nothing checked.
+        published.Keys.Should().BeEquivalentTo(
+            ["sqlserver", "redis", "api", "prometheus", "loki", "tempo", "grafana"]);
+
+        // Every exposed service named at once, not just the first.
+        using var scope = new FluentAssertions.Execution.AssertionScope();
+        foreach (var (service, mappings) in published)
+            mappings.Should().NotBeEmpty().And.OnlyContain(
+                mapping => mapping.StartsWith("127.0.0.1:"),
+                $"{service} in {composeFile} must not be reachable from the LAN");
     }
 }
