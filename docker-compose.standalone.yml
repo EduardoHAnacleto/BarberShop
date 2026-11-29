@@ -387,8 +387,12 @@ services:
   api:
     image: SEU_USUARIO/barbershop-api:latest
     container_name: barbershop-api
+    # Loopback only, for the reason given in docker-compose.yml: the API
+    # trusts X-Forwarded-For from the private ranges, so a port open to the
+    # LAN let any machine there forge it and dodge the sign-in rate limit.
+    # http://localhost:8080 on this machine works as before.
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     environment:
       - ASPNETCORE_ENVIRONMENT=Production
       - ASPNETCORE_URLS=http://+:8080
