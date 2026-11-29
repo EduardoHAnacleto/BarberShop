@@ -692,8 +692,9 @@ public class AppointmentsService : BaseService, IAppointmentsService
 
         if (outcome.Data is not { } entity)
         {
+            // Read before the lock, gone by the time it was granted.
             _logger.LogWarning("Appointment {AppointmentId} not found for update", id);
-            return Result<AppointmentResponseDTO>.Ok(null);
+            return Result<AppointmentResponseDTO>.Ok(null!);
         }
 
         await InvalidateAndNotifyAsync("appointments", "AppointmentsChanged");
