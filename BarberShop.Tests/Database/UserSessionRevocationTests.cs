@@ -12,6 +12,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 using System.IdentityModel.Tokens.Jwt;
 using System.Security.Claims;
+using System.Text.Json;
 
 namespace BarberShop.Tests.Database;
 
@@ -241,6 +242,28 @@ public sealed class UserSessionRevocationTests : IDisposable
         var after = await SignInAsync(id);
         after.Role.Should().Be(to.ToString());
         (await TokenIsAcceptedAsync(id, after.Stamp)).Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task AnEditThatLeavesIsActiveOut_DoesNotReactivateTheAccount()
+    {
+        // isActive used to default to true, so any PUT that left it out —
+        // an API client changing only the role — switched a deactivated
+        // account back on, and it could sign in again. Omitted now means
+        // "unchanged".
+        var (id, _) = await SeedUserAsync();
+        await AsAdminAsync(users => users.Update(id, Edit(isActive: false)));
+
+        var withoutIsActive = JsonSerializer.Deserialize<UserRequestDTO>(
+            $$"""{ "email": "{{Email}}", "passwordHash": "", "userRole": 0 }""",
+            new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
+        await AsAdminAsync(users => users.Update(id, withoutIsActive));
+
+        using (var context = _db.NewContext())
+            (await context.Users.AsNoTracking().SingleAsync(u => u.Id == id)).IsActive.Should().BeFalse();
+        // Even a token with the stamp the account has now is refused: it is
+        // still switched off.
+        (await TokenIsAcceptedAsync(id, (await SignInAsync(id)).Stamp)).Should().BeFalse();
     }
 
     [Fact]

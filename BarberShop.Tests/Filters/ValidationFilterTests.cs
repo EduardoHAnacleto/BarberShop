@@ -144,6 +144,23 @@ public class ValidationFilterTests
         new ChangePasswordDTO { CurrentPassword = "OldPass@123", NewPassword = "NewPass@456" },
         // No client sends paging today; the defaults must still be valid.
         new PaginationParams(),
+        // pages/admin/users.vue: a new user, and an edit, which sends an
+        // empty password to keep the current one. It always sends isActive.
+        new UserRequestDTO
+        {
+            Email = "new@barbershop.com", PasswordHash = "NewPass@456",
+            UserRole = UserRoles.Client, IsActive = true,
+        },
+        new UserRequestDTO
+        {
+            Email = "john@barbershop.com", PasswordHash = "",
+            UserRole = UserRoles.Admin, IsActive = false, WorkerId = 3,
+        },
+        // Another client may leave isActive out, which keeps the account
+        // as it is (UsersService.Update); nothing about that is invalid.
+        System.Text.Json.JsonSerializer.Deserialize<UserRequestDTO>(
+            """{ "email": "john@barbershop.com", "passwordHash": "", "userRole": 0 }""",
+            new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web))!,
     };
 
     [Theory]

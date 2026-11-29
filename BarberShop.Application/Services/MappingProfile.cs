@@ -57,6 +57,16 @@ namespace BarberShop.Application.Services
                 .ForMember(dest => dest.Id, opt => opt.Ignore())
                 // Never overwrite the revocation stamp from client input.
                 .ForMember(dest => dest.SecurityStamp, opt => opt.Ignore())
+                // An omitted IsActive (null) leaves the account as it is,
+                // rather than writing false over it — or true, as the DTO's
+                // old default did, which reactivated a switched-off account
+                // on any edit that left the field out. Create sets its own
+                // default (see UsersService.Create).
+                .ForMember(dest => dest.IsActive, opt =>
+                {
+                    opt.PreCondition(src => src.IsActive.HasValue);
+                    opt.MapFrom(src => src.IsActive!.Value);
+                })
                 .ForMember(dest => dest.PasswordHash, opt =>
                 {
                     // The admin edit form sends an empty PasswordHash to mean
@@ -65,7 +75,6 @@ namespace BarberShop.Application.Services
                     opt.PreCondition(src => !string.IsNullOrWhiteSpace(src.PasswordHash));
                     opt.MapFrom(src => BCrypt.Net.BCrypt.HashPassword(src.PasswordHash));
                 });
-            CreateMap<UserRequestDTO, UserResponseDTO>();
             CreateMap<User, UserResponseDTO>(); 
 
             // BusinessSchedule

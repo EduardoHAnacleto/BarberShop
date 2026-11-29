@@ -7,6 +7,7 @@ using BarberShop.Domain.Models;
 using FluentAssertions;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
+using System.Text.Json;
 
 namespace BarberShop.Tests.Services;
 
@@ -564,6 +565,113 @@ public class UsersServiceTests
         existing.CustomerId.Should().Be(customerAfter);
         existing.SecurityStamp.Should().Be(stamp);
         _stamps.Verify(s => s.InvalidateCacheAsync(It.IsAny<int>()), Times.Never);
+    }
+
+    // =========================
+    // AN OMITTED isActive
+    // =========================
+    // UserRequestDTO.IsActive was a bool that defaulted to true, so a PUT
+    // that left isActive out reactivated an account an admin had switched
+    // off. Omitted is now null, which an update reads as "unchanged" and a
+    // create as "active". These build the DTO from the JSON body, as the API
+    // does, so "omitted" is what a client really sends.
+
+    private static UserRequestDTO FromJson(string json) =>
+        JsonSerializer.Deserialize<UserRequestDTO>(
+            json, new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
+
+    private const string BodyWithoutIsActive =
+        """{ "email": "john@barbershop.com", "passwordHash": "", "userRole": 0 }""";
+
+    private static string BodyWithIsActive(bool isActive) =>
+        $$"""{ "email": "john@barbershop.com", "passwordHash": "", "userRole": 0, "isActive": {{(isActive ? "true" : "false")}} }""";
+
+    [Fact]
+    public async Task Update_WhenIsActiveIsOmitted_KeepsAnInactiveAccountInactive()
+    {
+        var existing = MakeUser(1);
+        existing.IsActive = false;
+        SetupUser(existing);
+
+        await _sut.Update(1, FromJson(BodyWithoutIsActive));
+
+        existing.IsActive.Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task Update_WhenIsActiveIsOmitted_KeepsAnActiveAccountActive()
+    {
+        // Not read as false either: that would switch the account off, and
+        // end its sessions, on an edit that never mentioned it.
+        var existing = MakeUser(1);
+        var stamp = existing.SecurityStamp;
+        SetupUser(existing);
+
+        await _sut.Update(1, FromJson(BodyWithoutIsActive));
+
+        existing.IsActive.Should().BeTrue();
+        existing.SecurityStamp.Should().Be(stamp);
+        _stamps.Verify(s => s.InvalidateCacheAsync(It.IsAny<int>()), Times.Never);
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task Update_WhenIsActiveIsGiven_AppliesIt(bool before, bool after)
+    {
+        var existing = MakeUser(1);
+        existing.IsActive = before;
+        SetupUser(existing);
+
+        await _sut.Update(1, FromJson(BodyWithIsActive(after)));
+
+        existing.IsActive.Should().Be(after);
+    }
+
+    // Every user Create adds, as it hands them to the repository.
+    private List<User> RecordAddedUsers()
+    {
+        var added = new List<User>();
+        _userRepo
+            .Setup(r => r.GetAllAsync(
+                It.IsAny<System.Linq.Expressions.Expression<Func<User, bool>>>(),
+                It.IsAny<Func<IQueryable<User>, IOrderedQueryable<User>>>(),
+                It.IsAny<System.Linq.Expressions.Expression<Func<User, object>>[]>()))
+            .ReturnsAsync([]);
+        _userRepo
+            .Setup(r => r.AddAsync(
+                It.IsAny<User>(),
+                It.IsAny<System.Linq.Expressions.Expression<Func<User, object>>[]>()))
+            .Callback((User u, System.Linq.Expressions.Expression<Func<User, object>>[] _) => added.Add(u))
+            .ReturnsAsync((User u, System.Linq.Expressions.Expression<Func<User, object>>[] _) => u);
+        return added;
+    }
+
+    [Fact]
+    public async Task Create_WhenIsActiveIsOmitted_CreatesAnActiveAccount()
+    {
+        // As create has always done, and as the admin form's blank user is.
+        var added = RecordAddedUsers();
+
+        var result = await _sut.Create(FromJson(
+            """{ "email": "new@barbershop.com", "passwordHash": "password123", "userRole": 0 }"""));
+
+        result.Success.Should().BeTrue();
+        added.Should().ContainSingle().Which.IsActive.Should().BeTrue();
+        result.Data!.IsActive.Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task Create_WhenIsActiveIsFalse_CreatesAnInactiveAccount()
+    {
+        var added = RecordAddedUsers();
+
+        var result = await _sut.Create(FromJson(
+            """{ "email": "new@barbershop.com", "passwordHash": "password123", "userRole": 0, "isActive": false }"""));
+
+        result.Success.Should().BeTrue();
+        added.Should().ContainSingle().Which.IsActive.Should().BeFalse();
+        result.Data!.IsActive.Should().BeFalse();
     }
 
     [Fact]

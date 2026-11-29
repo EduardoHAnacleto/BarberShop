@@ -178,6 +178,14 @@ public class UsersService : BaseService, IUsersService
 
         var user = _mapper.Map<User>(dto);
 
+        // An account created without saying whether it is active is active.
+        // That is what create has always done (the DTO used to default to
+        // true), what the admin users form asks for (its blank form is
+        // active, and it always sends the box), and what a new account is
+        // for. One nobody can sign in to is a deliberate choice, made by
+        // sending isActive: false.
+        user.IsActive = dto.IsActive ?? true;
+
         await _uow.Users.AddAsync(user);
         await _uow.SaveAsync();
         await InvalidateAndNotifyAsync("users", "UsersChanged");
@@ -240,7 +248,9 @@ public class UsersService : BaseService, IUsersService
         //
         // Only on the way out: reactivating, like any edit that leaves the
         // account active and its credentials and role alone, keeps the stamp.
-        var deactivated = user.IsActive && !dto.IsActive;
+        // An omitted IsActive (null) keeps the account as it is, so it is
+        // never a deactivation.
+        var deactivated = user.IsActive && dto.IsActive == false;
 
         // A change of role ends the sessions too, in either direction. The
         // role travels in the token (TokenService writes it as the role
