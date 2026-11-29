@@ -2424,4 +2424,85 @@ public class AppointmentsServiceTests
 
         booking.CompletedAt.Should().Be(EarlierEnding);
     }
+
+    // =========================
+    // COMPLETEDAT ON A COMPLETION
+    // =========================
+    // A booking that becomes Completed ended when it was completed, whatever
+    // it was before. A completion used to stamp only an empty CompletedAt,
+    // so a booking cancelled (CompletedAt = the cancellation) and then
+    // marked done — the client came after all — kept the cancellation's date
+    // as the day of its visit. CompletedAt is UTC everywhere it is written.
+
+    private static void ShouldBeNow(DateTime? completedAt) =>
+        completedAt.Should().BeCloseTo(DateTime.UtcNow, TimeSpan.FromSeconds(5));
+
+    [Theory]
+    [InlineData(Status.Cancelled)]
+    [InlineData(Status.Deleted)]
+    // Active bookings carry no date, but one left by an ending from before
+    // put-back bookings cleared it must not survive a completion either.
+    [InlineData(Status.Scheduled)]
+    [InlineData(Status.OnGoing)]
+    public async Task ChangeStatus_CompletingABooking_RecordsTheTimeOfCompletion(Status from)
+    {
+        var booking = Booking(1, "14:00", status: from);
+        booking.CompletedAt = EarlierEnding;
+        SetupAppointments(booking);
+
+        var result = await _sut.ChangeStatus(1, Status.Completed);
+
+        result.Success.Should().BeTrue();
+        booking.Status.Should().Be(Status.Completed);
+        ShouldBeNow(booking.CompletedAt);
+        ShouldBeNow(result.Data!.CompletedAt);
+    }
+
+    [Fact]
+    public async Task ChangeStatus_CompletingABookingAlreadyCompleted_KeepsItsDate()
+    {
+        // Not a second completion: it ended when it was first completed.
+        var booking = Booking(1, "14:00", status: Status.Completed);
+        booking.CompletedAt = EarlierEnding;
+        SetupAppointments(booking);
+
+        await _sut.ChangeStatus(1, Status.Completed);
+
+        booking.CompletedAt.Should().Be(EarlierEnding);
+    }
+
+    [Theory]
+    [InlineData(Status.Cancelled)]
+    [InlineData(Status.Deleted)]
+    [InlineData(Status.Scheduled)]
+    [InlineData(Status.OnGoing)]
+    public async Task Update_ByStaff_CompletingABooking_RecordsTheTimeOfCompletion(Status from)
+    {
+        var booking = Booking(1, "14:00", status: from);
+        booking.CompletedAt = EarlierEnding;
+        SetupAppointments(booking);
+
+        var result = await _sut.Update(1, MakeRequestDTO(Status.Completed, booking.ScheduledFor), isStaff: true);
+
+        result.Success.Should().BeTrue();
+        booking.Status.Should().Be(Status.Completed);
+        ShouldBeNow(booking.CompletedAt);
+    }
+
+    [Fact]
+    public async Task Update_ByStaff_CompletedAtInTheBody_IsNotWhatIsStored()
+    {
+        // The date is the server's record of when the booking ended, so a
+        // date in the body is not taken for it, even on the change that
+        // sets it.
+        var booking = Booking(1, "14:00", status: Status.Cancelled);
+        booking.CompletedAt = EarlierEnding;
+        SetupAppointments(booking);
+        var dto = MakeRequestDTO(Status.Completed, booking.ScheduledFor);
+        dto.CompletedAt = new DateTime(2020, 01, 01, 0, 0, 0, DateTimeKind.Utc);
+
+        await _sut.Update(1, dto, isStaff: true);
+
+        ShouldBeNow(booking.CompletedAt);
+    }
 }

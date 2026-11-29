@@ -535,6 +535,37 @@ public class AppointmentsService : BaseService, IAppointmentsService
     // draws ([AppointmentStatus] IN (0, 1)).
     private static bool IsActive(Status status) => status is Status.Scheduled or Status.OnGoing;
 
+    /// <summary>
+    /// What CompletedAt is once a booking goes from <paramref name="from"/>
+    /// to <paramref name="to"/>, given what it was.
+    ///
+    /// CompletedAt is when the booking ended: completed, or called off —
+    /// cancelled or deleted, which CancelAppointments and VirtualDelete stamp
+    /// with the moment they do it. UTC, like every write of it.
+    /// </summary>
+    private static DateTime? CompletedAtAfter(Status from, Status to, DateTime? completedAt)
+    {
+        // Put back on the calendar, so it has not ended: the earlier
+        // ending's date goes, and a later ending records its own.
+        if (!IsActive(from) && IsActive(to))
+            return null;
+
+        if (to == Status.Completed)
+        {
+            // Completed now, from anything else: now is when it ended. A
+            // completion used to stamp only an empty CompletedAt, so a
+            // booking cancelled on Monday and marked done on Friday — the
+            // client turned up after all — kept Monday, the date of an
+            // ending that did not stand, as the day of its visit.
+            //
+            // Already completed and being edited: it ended when it was
+            // completed, and keeps that date.
+            return from == Status.Completed ? completedAt ?? DateTime.UtcNow : DateTime.UtcNow;
+        }
+
+        return completedAt;
+    }
+
     // =========================
     // UPDATE
     // =========================
@@ -674,15 +705,13 @@ public class AppointmentsService : BaseService, IAppointmentsService
                     }
                 }
 
+                // As stored, before the body is mapped over it: what
+                // CompletedAt does depends on where the status came from.
+                var storedStatus = entity.Status;
+
                 if (isStaff)
                 {
                     _mapper.Map(dto, entity);
-
-                    // Put back on the calendar, so it has not ended: the
-                    // earlier ending's date goes, as in ChangeStatus, and a
-                    // later completion records its own.
-                    if (reactivates)
-                        entity.CompletedAt = null;
                 }
                 else
                 {
@@ -723,8 +752,9 @@ public class AppointmentsService : BaseService, IAppointmentsService
                 if (newService is not null)
                     entity.ServicePrice = newService.Price;
 
-                if (entity.Status == Status.Completed && entity.CompletedAt == null)
-                    entity.CompletedAt = DateTime.UtcNow;
+                // Never mapped from the body: it follows the status, the same
+                // way as in ChangeStatus.
+                entity.CompletedAt = CompletedAtAfter(storedStatus, entity.Status, entity.CompletedAt);
 
                 serviceChanged = newService is not null;
 
@@ -769,7 +799,7 @@ public class AppointmentsService : BaseService, IAppointmentsService
     // =========================
     // Focused status transition for the worker portal (start / complete /
     // no-show) without requiring the full appointment payload. Completing an
-    // appointment stamps CompletedAt once.
+    // appointment records when it was done (CompletedAtAfter).
     public async Task<Result<AppointmentResponseDTO>> ChangeStatus(int id, Status status)
     {
         using var span = _activitySource.StartActivity("ChangeAppointmentStatus");
@@ -786,19 +816,10 @@ public class AppointmentsService : BaseService, IAppointmentsService
 
         void Apply(Appointment target)
         {
-            // CompletedAt is when the booking ended, by completion,
-            // cancellation or deletion. One put back on the calendar has not
-            // ended, so the date goes. It used to stay, and since a
-            // completion only stamps an empty CompletedAt, completing the
-            // booking later kept the date of the earlier ending — a visit
-            // finished today was recorded on the day it had been cancelled.
-            if (!IsActive(target.Status) && IsActive(status))
-                target.CompletedAt = null;
-
+            // CompletedAt follows the status: see CompletedAtAfter.
+            var from = target.Status;
             target.Status = status;
-
-            if (status == Status.Completed && target.CompletedAt == null)
-                target.CompletedAt = DateTime.UtcNow;
+            target.CompletedAt = CompletedAtAfter(from, status, target.CompletedAt);
 
             _uow.Appointments.Update(target);
         }
