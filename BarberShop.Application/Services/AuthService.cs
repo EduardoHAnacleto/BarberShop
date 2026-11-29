@@ -101,6 +101,13 @@ public class AuthService : IAuthService
 
         if (user == null || !user.IsActive)
         {
+            // The answer is the same as for a wrong password, so the time it
+            // takes must be too. Without a password check this returned in
+            // well under a millisecond, where a wrong password costs a full
+            // BCrypt verify — and the difference told anyone timing the
+            // endpoint which addresses have an account.
+            SpendAPasswordCheck(dto.Password);
+
             _loginFailed.Add(1, new TagList { { "reason", "user_not_found_or_inactive" } });
             _logger.LogWarning("Login failed — user not found or inactive: {Email}", email);
             return Result<AuthResponseDTO>.Fail("Invalid credentials");
@@ -676,9 +683,40 @@ public class AuthService : IAuthService
     /// from a wrong password, so trying any password against an address
     /// revealed that it was a Google-only account, and the failed attempt was
     /// never counted. No password matches an account that has none.
+    ///
+    /// It still pays for a check, against the dummy hash: answering "no" at
+    /// once made a Google-only account the one kind that refused a password
+    /// in microseconds, which revealed it by timing instead of by status code.
     /// </summary>
-    private static bool PasswordMatches(string password, string? passwordHash) =>
-        !string.IsNullOrEmpty(passwordHash) && BCrypt.Net.BCrypt.Verify(password, passwordHash);
+    private static bool PasswordMatches(string password, string? passwordHash)
+    {
+        if (string.IsNullOrEmpty(passwordHash))
+        {
+            SpendAPasswordCheck(password);
+            return false;
+        }
+
+        return BCrypt.Net.BCrypt.Verify(password, passwordHash);
+    }
+
+    /// <summary>
+    /// A hash of a random password nobody knows, made by the same
+    /// HashPassword call — so with the same BCrypt work factor — as every real
+    /// account's. Verifying against it costs what verifying a real password
+    /// costs, and can never succeed. Made on first use rather than stored, so
+    /// it follows the work factor if that default ever changes.
+    /// </summary>
+    private static readonly Lazy<string> DummyPasswordHash = new(() =>
+        BCrypt.Net.BCrypt.HashPassword(
+            Convert.ToBase64String(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32))));
+
+    /// <summary>
+    /// Runs a BCrypt verify whose result is thrown away, on the sign-in paths
+    /// that reject without having a real hash to check, so every
+    /// "Invalid credentials" takes about as long as a wrong password does.
+    /// </summary>
+    private static void SpendAPasswordCheck(string? password) =>
+        _ = BCrypt.Net.BCrypt.Verify(password ?? string.Empty, DummyPasswordHash.Value);
 
     // Cryptographically random, URL-safe token — not the JWT/BCrypt libraries
     // already in use, so a dedicated generator instead of overloading either.

@@ -327,6 +327,87 @@ public class AuthServiceTests
         user.LockoutEnd.Should().NotBeNull();
     }
 
+    // =========================
+    // LOGIN — EVERY "INVALID CREDENTIALS" COSTS A PASSWORD CHECK
+    // =========================
+    // An unknown or inactive address, and an account with no password, were
+    // refused without running BCrypt at all, in well under a millisecond. A
+    // wrong password costs a full verify. Same message, very different time:
+    // enough to tell, by timing the endpoint, which addresses have accounts
+    // and which of those sign in only with Google. Those paths now verify
+    // against a dummy hash made with the same work factor.
+
+    [Theory]
+    [InlineData("unknown")]
+    [InlineData("inactive")]
+    [InlineData("no password")]
+    public async Task LoginAsync_WhenThereIsNoRealHashToCheck_StillAnswersInvalidCredentials(string account)
+    {
+        // The dummy check runs and its answer is thrown away: it must never
+        // let anyone in, whatever password is sent.
+        var user = account switch
+        {
+            "unknown" => null,
+            "inactive" => MakeUser(isActive: false),
+            _ => MakeGoogleOnlyUser(),
+        };
+        _userRepo.Setup(r => r.GetByEmailAsync("john@barbershop.com")).ReturnsAsync(user);
+
+        var result = await _sut.LoginAsync(MakeLoginDTO(password: "password123"));
+
+        result.Success.Should().BeFalse();
+        result.Error.Should().Be("Invalid credentials");
+        result.Data.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task LoginAsync_RefusingAnUnknownAddressOrAnAccountWithNoPassword_TakesAboutAsLongAsAWrongPassword()
+    {
+        // Coarse on purpose, so it cannot flake: without the dummy check the
+        // fast paths were three orders of magnitude quicker than a BCrypt
+        // verify, and this only asks that they take at least a quarter as
+        // long. Measurements are interleaved so that a busy machine slows
+        // all three kinds alike, and the median of each is compared.
+        var known = MakeUser();
+        var googleOnly = MakeGoogleOnlyUser();
+        googleOnly.Email = "google@barbershop.com";
+        _userRepo.Setup(r => r.GetByEmailAsync("john@barbershop.com")).ReturnsAsync(known);
+        _userRepo.Setup(r => r.GetByEmailAsync("google@barbershop.com")).ReturnsAsync(googleOnly);
+        _userRepo.Setup(r => r.GetByEmailAsync("nobody@barbershop.com")).ReturnsAsync((User?)null);
+
+        async Task<double> TimeAsync(string email)
+        {
+            // Never let the counter reach the lockout, which answers without
+            // any check and would skew the comparison.
+            known.FailedLoginAttempts = 0;
+            googleOnly.FailedLoginAttempts = 0;
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            var result = await _sut.LoginAsync(MakeLoginDTO(email: email, password: "wrongpassword"));
+            watch.Stop();
+            result.Error.Should().Be("Invalid credentials");
+            return watch.Elapsed.TotalMilliseconds;
+        }
+
+        // Warm-up: JIT, and the dummy hash is made on first use.
+        await TimeAsync("john@barbershop.com");
+        await TimeAsync("nobody@barbershop.com");
+
+        var wrongPassword = new List<double>();
+        var unknown = new List<double>();
+        var noPassword = new List<double>();
+        for (var i = 0; i < 3; i++)
+        {
+            wrongPassword.Add(await TimeAsync("john@barbershop.com"));
+            unknown.Add(await TimeAsync("nobody@barbershop.com"));
+            noPassword.Add(await TimeAsync("google@barbershop.com"));
+        }
+
+        static double Median(List<double> values) => values.Order().ElementAt(values.Count / 2);
+        var floor = Median(wrongPassword) * 0.25;
+        Median(unknown).Should().BeGreaterThan(floor, "an unknown address must cost a password check too");
+        Median(noPassword).Should().BeGreaterThan(floor, "an account with no password must cost a password check too");
+    }
+
     [Fact]
     public async Task LoginAsync_WhenFailedAttemptsReachFive_LocksAccount()
     {
