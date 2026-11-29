@@ -50,7 +50,7 @@ public class UsersService : BaseService, IUsersService
         IRedisService redis,
         INotificationPublisher notifications,
         ILogger<UsersService> logger,
-        ISecurityStampService stamps) : base(redis, notifications)
+        ISecurityStampService stamps) : base(redis, notifications, logger)
     {
         _uow = uow;
         _mapper = mapper;

@@ -58,7 +58,7 @@ public class AppointmentsService : BaseService, IAppointmentsService
         INotificationPublisher notifications,
         ILogger<AppointmentsService> logger,
         IWaitlistService waitlist,
-        IShopClock clock) : base(redis, notifications)
+        IShopClock clock) : base(redis, notifications, logger)
     {
         _uow = uow;
         _mapper = mapper;

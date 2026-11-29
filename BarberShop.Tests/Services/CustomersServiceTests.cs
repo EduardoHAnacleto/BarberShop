@@ -450,4 +450,27 @@ public class CustomersServiceTests
         created.Success.Should().BeTrue();
         reload.Select(c => c.Name).Should().Equal("John Doe", "Jane Doe");
     }
+
+    // =========================
+    // AFTER THE COMMIT
+    // =========================
+    [Fact]
+    public async Task Update_WhenSignalRFailsAfterTheCommit_StillSucceeds()
+    {
+        var existing = MakeCustomer(1);
+        _customerRepo
+            .Setup(r => r.GetByIdAsync(
+                1,
+                It.IsAny<System.Linq.Expressions.Expression<Func<Customer, object>>[]>()))
+            .ReturnsAsync(existing);
+        _notifications.Setup(n => n.PublishAsync(It.IsAny<string>(), It.IsAny<string>()))
+            .ThrowsAsync(new InvalidOperationException("SignalR is down"));
+
+        var result = await _sut.Update(1, MakeCustomerDTO("Jane Updated"));
+
+        result.Success.Should().BeTrue();
+        result.Data!.Name.Should().Be("Jane Updated");
+        _uow.Verify(u => u.SaveAsync(), Times.Once);
+        _redis.Verify(r => r.InvalidateByPrefixAsync("customers"), Times.Once);
+    }
 }

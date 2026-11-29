@@ -476,52 +476,18 @@ public class AuthService : IAuthService
 
     /// <summary>
     /// Publishes change events after a write that has already been committed,
-    /// the same way the other services do through BaseService — but without
-    /// letting a SignalR failure report the write itself as failed. An admin
-    /// page that misses an event is stale until its next reload; a false
-    /// failure sends the user to retry something that already happened. Each
-    /// event is attempted even if an earlier one throws.
+    /// best-effort, as every service's writes now do (see AfterCommit): a
+    /// SignalR failure is logged, never reported as the write failing.
     /// </summary>
-    private async Task NotifyAfterCommitAsync(params (string Channel, string EventName)[] events)
-    {
-        foreach (var (channel, eventName) in events)
-        {
-            try
-            {
-                await _notifications.PublishAsync(channel, eventName);
-            }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(ex,
-                    "Could not publish {EventName} on {Channel} after a committed write; open pages refresh on their next load",
-                    eventName, channel);
-            }
-        }
-    }
+    private Task NotifyAfterCommitAsync(params (string Channel, string EventName)[] events)
+        => AfterCommit.NotifyAsync(_notifications, _logger, events);
 
     /// <summary>
     /// Drops cached lists after a write that has already been committed,
-    /// without letting a cache failure report the write itself as failed. A
-    /// stale list corrects itself when its entry expires; a false failure
-    /// does not — the caller retries something that already happened. Each
-    /// prefix is attempted even if an earlier one throws.
+    /// best-effort in the same way (see AfterCommit).
     /// </summary>
-    private async Task InvalidateAfterCommitAsync(params string[] prefixes)
-    {
-        foreach (var prefix in prefixes)
-        {
-            try
-            {
-                await _redis.InvalidateByPrefixAsync(prefix);
-            }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(ex,
-                    "Could not invalidate the cached {Prefix} list after a committed write; it stays stale until it expires",
-                    prefix);
-            }
-        }
-    }
+    private Task InvalidateAfterCommitAsync(params string[] prefixes)
+        => AfterCommit.InvalidateAsync(_redis, _logger, prefixes);
 
     // =========================
     // LOGOUT

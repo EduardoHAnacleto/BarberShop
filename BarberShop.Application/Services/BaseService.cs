@@ -1,4 +1,5 @@
 using BarberShop.Application.Interfaces;
+using Microsoft.Extensions.Logging;
 
 namespace BarberShop.Application.Services;
 
@@ -6,11 +7,13 @@ public abstract class BaseService
 {
     protected readonly IRedisService _redis;
     protected readonly INotificationPublisher _notifications;
+    private readonly ILogger _afterCommitLogger;
 
-    protected BaseService(IRedisService redis, INotificationPublisher notifications)
+    protected BaseService(IRedisService redis, INotificationPublisher notifications, ILogger logger)
     {
         _redis = redis;
         _notifications = notifications;
+        _afterCommitLogger = logger;
     }
 
     // Cache-aside, with a version per prefix in every key.
@@ -63,11 +66,19 @@ public abstract class BaseService
         return data;
     }
 
+    // Runs after the write is committed, so it is best-effort: a Redis or
+    // SignalR failure is logged and the request still succeeds, because the
+    // data is saved and saying otherwise sends the client to redo a write
+    // that already happened. See AfterCommit. It used to let either failure
+    // escape as a 500.
+    //
     // Invalidates before it publishes: the refetch the event sets off must
-    // already find the new version.
+    // already find the new version. The event is published even when the
+    // invalidation failed — the open pages then refetch a list that is still
+    // cached, which is no worse than not refetching at all.
     protected async Task InvalidateAndNotifyAsync(string cachePrefix, string eventName)
     {
-        await _redis.InvalidateByPrefixAsync(cachePrefix);
-        await _notifications.PublishAsync(cachePrefix, eventName);
+        await AfterCommit.InvalidateAsync(_redis, _afterCommitLogger, [cachePrefix]);
+        await AfterCommit.NotifyAsync(_notifications, _afterCommitLogger, [(cachePrefix, eventName)]);
     }
 }

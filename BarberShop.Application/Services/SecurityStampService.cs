@@ -78,6 +78,13 @@ public class SecurityStampService : ISecurityStampService
     // Call after the rotation is committed, never before: a check that read
     // the version after a bump made ahead of the commit could still read the
     // old stamp, and store it under the new version.
+    //
+    // Best-effort, like every step after a commit (see AfterCommit): the new
+    // stamp is saved, so a Redis outage here is logged rather than turning a
+    // logout or a password change that happened into a 500. What it costs is
+    // bounded: a stamp cached before the outage is served until it expires,
+    // at most CacheTtl, and while Redis is down no token passes the check at
+    // all.
     public Task InvalidateCacheAsync(int userId)
-        => _redis.InvalidateByPrefixAsync(CachePrefix(userId));
+        => AfterCommit.InvalidateAsync(_redis, _logger, [CachePrefix(userId)]);
 }

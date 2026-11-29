@@ -2267,4 +2267,29 @@ public class AppointmentsServiceTests
 
         result.Success.Should().BeTrue();
     }
+
+    // =========================
+    // AFTER THE COMMIT
+    // =========================
+    [Fact]
+    public async Task Create_WhenRedisIsDownAfterTheCommit_StillReportsTheBooking()
+    {
+        // The booking is committed before the cache is touched. Reporting a
+        // failure here invited the customer to book again.
+        _redis.Setup(r => r.InvalidateByPrefixAsync(It.IsAny<string>()))
+            .ThrowsAsync(new StackExchange.Redis.RedisConnectionException(
+                StackExchange.Redis.ConnectionFailureType.UnableToConnect, "Redis is down"));
+        _appointmentRepo
+            .Setup(r => r.AddAsync(
+                It.IsAny<Appointment>(),
+                It.IsAny<System.Linq.Expressions.Expression<Func<Appointment, object>>[]>()))
+            .ReturnsAsync((Appointment a,
+                System.Linq.Expressions.Expression<Func<Appointment, object>>[] _) => a);
+
+        var result = await _sut.Create(MakeRequestDTO());
+
+        result.Success.Should().BeTrue();
+        result.Data.Should().NotBeNull();
+        _notifications.Verify(n => n.PublishAsync("appointments", "AppointmentsChanged"), Times.Once);
+    }
 }

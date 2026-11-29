@@ -2,6 +2,7 @@
 using BarberShop.Application.Services;
 using BarberShop.Tests.Helpers;
 using FluentAssertions;
+using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 
 namespace BarberShop.Tests.Services;
@@ -16,7 +17,7 @@ public class BaseServiceCacheTests
     // exposes them unchanged, under the key and prefix the appointments
     // list uses.
     private sealed class AppointmentsCache(IRedisService redis, INotificationPublisher notifications)
-        : BaseService(redis, notifications)
+        : BaseService(redis, notifications, NullLogger.Instance)
     {
         public Task<List<string>?> GetListAsync(Func<Task<List<string>?>> load)
             => GetCachedAsync("appointments:all", load);
@@ -108,5 +109,42 @@ public class BaseServiceCacheTests
         var next = await _sut.GetListAsync(LoadFrom(table));
 
         next.Should().Equal("first", "second");
+    }
+
+    // =========================
+    // AFTER THE COMMIT
+    // =========================
+    // InvalidateAndNotifyAsync runs once the write is saved. A Redis or
+    // SignalR failure there used to escape as a 500 for a write that had
+    // happened; now it is logged, and the other step is still attempted.
+    private static Exception RedisDown() =>
+        new StackExchange.Redis.RedisConnectionException(
+            StackExchange.Redis.ConnectionFailureType.UnableToConnect, "Redis is down");
+
+    [Fact]
+    public async Task Invalidate_WhenRedisIsDown_DoesNotThrow_AndStillPublishes()
+    {
+        var redis = new Mock<IRedisService>();
+        redis.Setup(r => r.InvalidateByPrefixAsync(It.IsAny<string>())).ThrowsAsync(RedisDown());
+        var notifications = new Mock<INotificationPublisher>();
+        var sut = new AppointmentsCache(redis.Object, notifications.Object);
+
+        await sut.Invoking(s => s.InvalidateAsync()).Should().NotThrowAsync();
+
+        notifications.Verify(n => n.PublishAsync("appointments", "AppointmentsChanged"), Times.Once);
+    }
+
+    [Fact]
+    public async Task Invalidate_WhenPublishingFails_DoesNotThrow_AndTheCacheIsStillInvalidated()
+    {
+        var redis = new InMemoryRedisService();
+        var notifications = new Mock<INotificationPublisher>();
+        notifications.Setup(n => n.PublishAsync(It.IsAny<string>(), It.IsAny<string>()))
+            .ThrowsAsync(new InvalidOperationException("SignalR is down"));
+        var sut = new AppointmentsCache(redis, notifications.Object);
+
+        await sut.Invoking(s => s.InvalidateAsync()).Should().NotThrowAsync();
+
+        (await redis.GetPrefixVersionAsync("appointments")).Should().Be(1);
     }
 }

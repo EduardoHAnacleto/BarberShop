@@ -137,4 +137,19 @@ public class SecurityStampServiceTests
 
         (await _sut.ValidateAsync(UserId, "old-stamp")).Should().BeFalse();
     }
+
+    [Fact]
+    public async Task InvalidateCache_WhenRedisIsDown_DoesNotThrow()
+    {
+        // Called after the new stamp is committed: a Redis outage must not
+        // turn a logout or a password change that happened into a 500.
+        var redis = new Mock<IRedisService>();
+        redis.Setup(r => r.InvalidateByPrefixAsync(It.IsAny<string>()))
+            .ThrowsAsync(new StackExchange.Redis.RedisConnectionException(
+                StackExchange.Redis.ConnectionFailureType.UnableToConnect, "Redis is down"));
+        var sut = new SecurityStampService(
+            new Mock<IUnitOfWork>().Object, redis.Object, NullLogger<SecurityStampService>.Instance);
+
+        await sut.Invoking(s => s.InvalidateCacheAsync(UserId)).Should().NotThrowAsync();
+    }
 }
