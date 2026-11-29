@@ -4,20 +4,20 @@ using FluentValidation;
 namespace BarberShop.Application.Validators;
 
 /// <summary>
-/// A worker's per-weekday override of the shop's hours. Same shape and the
-/// same rules as BusinessScheduleValidator — the admin worker-schedules page
-/// edits one of these per row.
+/// A worker's per-weekday override of the shop's hours. The same time rules
+/// as BusinessScheduleValidator — the admin worker-schedules page edits one of
+/// these per row.
+///
+/// Only the hours are checked. The worker and the day come from the route
+/// (PUT /api/workers/{workerId}/schedule/{day}), and WorkerScheduleService
+/// uses those and ignores the body's copies. Rules on the body's WorkerId and
+/// DayOfWeek would judge fields nothing reads — and the admin page does not
+/// send a workerId at all, so a WorkerId rule refused every save it made.
 /// </summary>
 public class WorkerScheduleValidator : AbstractValidator<WorkerScheduleDTO>
 {
     public WorkerScheduleValidator()
     {
-        RuleFor(x => x.WorkerId)
-            .GreaterThan(0).WithMessage("WorkerId must be greater than 0.");
-
-        RuleFor(x => x.DayOfWeek)
-            .IsInEnum().WithMessage("DayOfWeek is invalid.");
-
         When(x => x.IsOpen, () =>
         {
             RuleFor(x => x.OpenTime)

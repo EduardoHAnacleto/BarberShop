@@ -25,9 +25,9 @@ var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddOpenApi();
 builder.Services.AddControllers(o =>
     {
-        // Fills ModelState from the FluentValidation validators registered
-        // below, which is what makes the controllers' own
-        // `if (!ModelState.IsValid)` checks mean anything. See ValidationFilter.
+        // Runs the FluentValidation validators registered below and answers
+        // 400 itself when one fails, so an action is protected whether or not
+        // it checks ModelState. See ValidationFilter.
         o.Filters.Add<ValidationFilter>();
     })
     .AddJsonOptions(o =>
@@ -211,8 +211,10 @@ builder.Services.AddMemoryCache();
 builder.Services.AddExceptionHandler<GlobalExceptionHandler>();
 builder.Services.AddProblemDetails();
 
-// FluentValidation — validators are registered for manual use in service layer.
-// Controllers already validate ModelState explicitly via if (!ModelState.IsValid).
+// FluentValidation — every validator in the Application assembly. Nothing
+// calls them directly: ValidationFilter (registered on AddControllers above)
+// runs the one matching each action argument and refuses the request with a
+// 400 before the action runs.
 builder.Services.AddValidatorsFromAssemblyContaining<LoginValidator>();
 
 // =========================

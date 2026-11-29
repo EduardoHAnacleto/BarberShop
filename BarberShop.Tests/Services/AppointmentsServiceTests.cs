@@ -1176,12 +1176,11 @@ public class AppointmentsServiceTests
     // PAST-TIME GUARD
     // =========================
 
-    // AppointmentRequestValidator carries a "must be a future date" rule, but
-    // nothing invokes it: validators are registered for manual use and no
-    // service calls them, so ModelState.IsValid reflects DataAnnotations only.
-    // Booking a slot that had already gone by returned 201. The rule also
-    // compared against DateTime.UtcNow, which is the wrong clock — ScheduledFor
-    // is naive wall-clock in the shop's zone.
+    // The service owns this rule, not AppointmentRequestValidator: the
+    // validator's old "must be a future date" rule never ran, and when it
+    // did it compared against DateTime.UtcNow, which is the wrong clock —
+    // ScheduledFor is naive wall-clock in the shop's zone. Booking a slot
+    // that had already gone by returned 201.
 
     [Fact]
     public async Task Create_WhenSlotAlreadyPassed_Fails()

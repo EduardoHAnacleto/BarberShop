@@ -69,16 +69,13 @@ public class AppointmentsService : BaseService, IAppointmentsService
     /// <summary>
     /// Rejects a time that has already gone by in the shop's own clock.
     ///
-    /// AppointmentRequestValidator carries this rule, but nothing runs it:
-    /// validators are registered "for manual use in the service layer" and no
-    /// service calls them, so ModelState.IsValid in the controller only ever
-    /// reflects DataAnnotations. Booking a slot in the past returned 201.
-    ///
-    /// The rule also compared against DateTime.UtcNow, which is wrong here for
-    /// the same reason the availability grid was: ScheduledFor is naive
-    /// wall-clock in the shop's zone, so comparing it to UTC is off by the
-    /// shop's offset — thirteen hours for the seeded Auckland shop, enough to
-    /// accept a whole day of past slots.
+    /// Here and not in AppointmentRequestValidator, which once carried it and
+    /// never ran it — booking a slot in the past returned 201. That rule also
+    /// compared against DateTime.UtcNow, which is wrong here for the same
+    /// reason the availability grid was: ScheduledFor is naive wall-clock in
+    /// the shop's zone, so comparing it to UTC is off by the shop's offset —
+    /// thirteen hours for the seeded Auckland shop, enough to accept a whole
+    /// day of past slots.
     /// </summary>
     private string? PastTimeError(DateTime scheduledFor) =>
         scheduledFor <= _clock.Now

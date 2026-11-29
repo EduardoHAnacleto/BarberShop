@@ -1,4 +1,5 @@
 using FluentValidation;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.Filters;
 
 namespace BarberShop.API.Filters;
@@ -19,8 +20,16 @@ namespace BarberShop.API.Filters;
 /// A filter rather than the <c>FluentValidation.AspNetCore</c> package: that
 /// package's own documentation no longer recommends it for new work — it hooks
 /// the MVC model-binding pipeline, which is synchronous, so an async rule
-/// throws at runtime. A filter runs async, and the nineteen ModelState checks
-/// already in the controllers start working without touching one of them.
+/// throws at runtime. A filter runs async.
+///
+/// It also rejects the request itself rather than leaving that to the action.
+/// Filling ModelState alone only helped the actions that happened to open
+/// with an <c>if (!ModelState.IsValid)</c> check, and about a dozen did not —
+/// change-password, the paged lists, status change, batch cancel and delay,
+/// closures and both schedule editors ran with whatever bound, their
+/// validators written and never consulted. <c>[ApiController]</c>'s automatic
+/// 400 does not cover for them either: it runs before this filter, while
+/// ModelState still holds only binding errors.
 /// </summary>
 public sealed class ValidationFilter : IAsyncActionFilter
 {
@@ -55,6 +64,18 @@ public sealed class ValidationFilter : IAsyncActionFilter
                 // implementation detail of the action signature.
                 context.ModelState.AddModelError(failure.PropertyName, failure.ErrorMessage);
             }
+        }
+
+        // Every argument is validated before deciding, so the client sees all
+        // of its mistakes in one response rather than one per round trip.
+        //
+        // The same body the controllers' own BadRequest(ModelState) returns,
+        // so a client cannot tell which of the two refused it — and the
+        // explicit checks still in the actions stay correct, merely redundant.
+        if (!context.ModelState.IsValid)
+        {
+            context.Result = new BadRequestObjectResult(context.ModelState);
+            return;
         }
 
         await next();
