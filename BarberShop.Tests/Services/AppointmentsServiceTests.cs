@@ -1,4 +1,5 @@
 ﻿using AutoMapper;
+using BarberShop.Application.Common;
 using BarberShop.Application.DTOs;
 using BarberShop.Application.Interfaces;
 using BarberShop.Application.Services;
@@ -468,6 +469,30 @@ public class AppointmentsServiceTests
         result.Success.Should().BeFalse();
         result.Error.Should().Be("All occurrences conflict with existing appointments");
         _uow.Verify(u => u.SaveAsync(), Times.Never);
+    }
+
+    [Fact]
+    public async Task CreateRecurring_WhenTheInsertLosesARace_ReturnsFailInsteadOfThrowing()
+    {
+        // Every week was free when checked, but another booking took one of
+        // those exact times before the insert and the unique key refused it.
+        // That exception used to escape and turn the whole series into a 500.
+        var dto = MakeRecurringRequestDTO(repeatWeeks: 3);
+        _appointmentRepo
+            .Setup(r => r.AddAsync(
+                It.IsAny<Appointment>(),
+                It.IsAny<System.Linq.Expressions.Expression<Func<Appointment, object>>[]>()))
+            .ReturnsAsync((Appointment a,
+                System.Linq.Expressions.Expression<Func<Appointment, object>>[] _) => a);
+        _uow.Setup(u => u.SaveAsync())
+            .ThrowsAsync(new ConcurrencyConflictException("duplicate key", new Exception("2601")));
+
+        var result = await _sut.CreateRecurring(dto);
+
+        result.Success.Should().BeFalse();
+        result.Error.Should().Contain("just booked by someone else").And.Contain("nothing was booked");
+        // Nothing was stored, so nothing is announced.
+        _notifications.Verify(n => n.PublishAsync(It.IsAny<string>(), It.IsAny<string>()), Times.Never);
     }
 
     [Theory]

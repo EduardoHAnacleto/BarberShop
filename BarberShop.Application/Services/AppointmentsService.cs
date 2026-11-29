@@ -356,10 +356,27 @@ public class AppointmentsService : BaseService, IAppointmentsService
             return Result<RecurringAppointmentResultDTO>.Fail("All occurrences conflict with existing appointments");
         }
 
-        foreach (var entity in toCreate)
-            await _uow.Appointments.AddAsync(entity);
+        try
+        {
+            foreach (var entity in toCreate)
+                await _uow.Appointments.AddAsync(entity);
 
-        await _uow.SaveAsync();
+            await _uow.SaveAsync();
+        }
+        catch (ConcurrencyConflictException)
+        {
+            // Another booking took one of these exact times between the
+            // per-week check above and this insert, and the booking key
+            // refused it. The whole series is one SaveChanges, so nothing was
+            // stored — a retry re-runs the check, which now sees the taken
+            // week and skips it like any other conflict.
+            _logger.LogWarning(
+                "Recurring appointment creation lost a race for WorkerId {WorkerId} starting {ScheduledFor}",
+                dto.WorkerId, dto.ScheduledFor);
+            return Result<RecurringAppointmentResultDTO>.Fail(
+                "One of these times was just booked by someone else, so nothing was booked. Please try again.");
+        }
+
         await InvalidateAndNotifyAsync("appointments", "AppointmentsChanged");
 
         _appointmentsCreated.Add(toCreate.Count,
