@@ -633,7 +633,16 @@ public class AppointmentsService : BaseService, IAppointmentsService
                     targetWorkerId != entity.WorkerId ||
                     serviceId != entity.ServiceId;
 
-                if (slotMoves &&
+                // Staff also set the status (a customer's PUT keeps it), and a
+                // cancelled, completed or deleted booking set back to
+                // Scheduled or OnGoing claims its slot again without moving at
+                // all, as through ChangeStatus. That went unchecked here, so a
+                // PUT could put it back on top of a client booked into the
+                // slot since.
+                var reactivates =
+                    isStaff && !IsActive(entity.Status) && IsActive(dto.Status);
+
+                if ((slotMoves || reactivates) &&
                     await HasConflictAsync(targetWorkerId, serviceId, dto.ScheduledFor, id))
                 {
                     _logger.LogWarning(

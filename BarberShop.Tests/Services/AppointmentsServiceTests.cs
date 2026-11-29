@@ -1386,6 +1386,41 @@ public class AppointmentsServiceTests
     }
 
     [Fact]
+    public async Task Update_ByStaff_PuttingACancelledBookingBackOntoATimeTakenSince_Fails()
+    {
+        // Staff set the status in a PUT, so a PUT reactivates a booking as
+        // surely as the status endpoint does. Its time, worker and service
+        // did not change, and only a change to one of those was checked, so
+        // it was saved on top of the client booked at 14:15 since.
+        var booking = Booking(1, "14:00", status: Status.Cancelled);
+        SetupAppointments(booking);
+        SetupCalendar(1, booking, Booking(99, "14:15"));
+
+        var result = await _sut.Update(
+            1, MakeRequestDTO(Status.Scheduled, booking.ScheduledFor), isStaff: true);
+
+        result.Success.Should().BeFalse();
+        result.Error.Should().Be("This time slot is no longer available");
+        booking.Status.Should().Be(Status.Cancelled);
+        ShouldHaveStagedNothing();
+    }
+
+    [Fact]
+    public async Task Update_ByStaff_PuttingACancelledBookingBackOntoAFreeTime_Succeeds()
+    {
+        var booking = Booking(1, "14:00", status: Status.Cancelled);
+        SetupAppointments(booking);
+        SetupCalendar(1, booking, Booking(99, "14:30"));
+
+        var result = await _sut.Update(
+            1, MakeRequestDTO(Status.Scheduled, booking.ScheduledFor), isStaff: true);
+
+        result.Success.Should().BeTrue();
+        booking.Status.Should().Be(Status.Scheduled);
+        ShouldHaveBeenWrittenUnderLock("appointments:worker:1");
+    }
+
+    [Fact]
     public async Task Update_WhenTheBookingChangedWorkerBeforeTheLock_ReturnsAConflictAndWritesNothing()
     {
         // Read with worker 1, but by the time the lock on worker 1 was granted
