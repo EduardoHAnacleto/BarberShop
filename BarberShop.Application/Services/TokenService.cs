@@ -11,7 +11,8 @@ public class TokenService
 {
     // Session lifetime is primarily governed by the SecurityStamp claim, which
     // is validated on every request and rotated on logout / password change /
-    // email change — so a stolen token can always be revoked.
+    // email change / role change / deactivation — so a stolen token can
+    // always be revoked, and a token never outlives the role it claims.
     //
     // The exp is nonetheless a real bound, not a formality. The SignalR JS
     // client cannot set an Authorization header on the WebSocket transport, so

@@ -61,7 +61,8 @@ public static class SwaggerExtensions
                 // Tokens are long-lived; real session lifetime is enforced here.
                 // Every authenticated request checks the token's "stamp" claim
                 // against the user's current SecurityStamp (Redis-cached), so
-                // logout / password change / email change revoke old tokens.
+                // logout / password change / email change / role change /
+                // deactivation revoke old tokens.
                 options.Events = new JwtBearerEvents
                 {
                     // SignalR's WebSocket and Server-Sent Events transports

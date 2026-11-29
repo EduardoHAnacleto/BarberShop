@@ -486,6 +486,86 @@ public class UsersServiceTests
         _stamps.Verify(s => s.InvalidateCacheAsync(It.IsAny<int>()), Times.Never);
     }
 
+    // =========================
+    // UPDATE — A ROLE CHANGE ENDS SESSIONS
+    // =========================
+    // The role is a claim in the token, and the Admin checks read the claim,
+    // not the row. Changing UserRole did not rotate the stamp, so a demoted
+    // admin kept the Admin role in every token they held until they logged
+    // out or it expired (up to 30 days). Any change of role now rotates it
+    // and, after the commit, invalidates the stamp cache. The token itself
+    // is in Database/UserSessionRevocationTests.
+
+    [Theory]
+    [InlineData(UserRoles.Admin, UserRoles.Client)]
+    [InlineData(UserRoles.Admin, UserRoles.User)]
+    [InlineData(UserRoles.User, UserRoles.Client)]
+    [InlineData(UserRoles.Client, UserRoles.Admin)]
+    [InlineData(UserRoles.Client, UserRoles.User)]
+    public async Task Update_WhenTheRoleChanges_RotatesTheStamp(UserRoles from, UserRoles to)
+    {
+        var existing = MakeUser(1);
+        existing.UserRole = from;
+        var originalStamp = existing.SecurityStamp;
+        var originalHash = existing.PasswordHash;
+        SetupUser(existing);
+        var calls = RecordSaveAndInvalidation();
+
+        var dto = KeepCredentials(existing, isActive: true);
+        dto.UserRole = to;
+        await _sut.Update(1, dto);
+
+        existing.UserRole.Should().Be(to);
+        existing.SecurityStamp.Should().NotBe(originalStamp);
+        existing.PasswordHash.Should().Be(originalHash);
+        calls.Should().Equal("save", "invalidate 1");
+    }
+
+    [Fact]
+    public async Task Update_WhenTheRoleStaysTheSame_KeepsTheStamp()
+    {
+        var existing = MakeUser(1);
+        existing.UserRole = UserRoles.Admin;
+        var stamp = existing.SecurityStamp;
+        SetupUser(existing);
+
+        var dto = KeepCredentials(existing, isActive: true);
+        dto.UserRole = UserRoles.Admin;
+        await _sut.Update(1, dto);
+
+        existing.SecurityStamp.Should().Be(stamp);
+        _stamps.Verify(s => s.InvalidateCacheAsync(It.IsAny<int>()), Times.Never);
+    }
+
+    [Theory]
+    [InlineData(null, 5, null, null)]  // linked to a barber
+    [InlineData(5, null, null, null)]  // the barber link removed
+    [InlineData(5, null, 6, null)]     // moved to another barber
+    [InlineData(null, null, null, 7)]  // linked to a customer
+    [InlineData(null, 7, null, null)]  // the customer link removed
+    public async Task Update_WhenOnlyTheLinkedRecordsChange_KeepsTheStamp(
+        int? workerBefore, int? customerBefore, int? workerAfter, int? customerAfter)
+    {
+        // Not in the token: every check reads the links from the row on each
+        // request, so the next one already acts on the new link. Signing the
+        // user out would protect nothing.
+        var existing = MakeUser(1);
+        existing.WorkerId = workerBefore;
+        existing.CustomerId = customerBefore;
+        var stamp = existing.SecurityStamp;
+        SetupUser(existing);
+
+        var dto = KeepCredentials(existing, isActive: true);
+        dto.WorkerId = workerAfter;
+        dto.CustomerId = customerAfter;
+        await _sut.Update(1, dto);
+
+        existing.WorkerId.Should().Be(workerAfter);
+        existing.CustomerId.Should().Be(customerAfter);
+        existing.SecurityStamp.Should().Be(stamp);
+        _stamps.Verify(s => s.InvalidateCacheAsync(It.IsAny<int>()), Times.Never);
+    }
+
     [Fact]
     public async Task Update_WhenUserNotFound_ReturnsSuccessWithNullData()
     {

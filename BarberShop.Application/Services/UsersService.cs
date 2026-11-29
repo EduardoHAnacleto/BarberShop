@@ -239,10 +239,35 @@ public class UsersService : BaseService, IUsersService
         // afresh.
         //
         // Only on the way out: reactivating, like any edit that leaves the
-        // account active and its credentials alone, keeps the stamp.
+        // account active and its credentials and role alone, keeps the stamp.
         var deactivated = user.IsActive && !dto.IsActive;
 
-        var revokeTokens = emailChanged || passwordChanged || deactivated;
+        // A change of role ends the sessions too, in either direction. The
+        // role travels in the token (TokenService writes it as the role
+        // claim) and [Authorize(Roles = "Admin")] and User.IsInRole read it
+        // from there, never from the row, so an admin demoted to client went
+        // on passing every admin check with the tokens they already held,
+        // until they logged out or the token expired — up to 30 days with
+        // "remember me". A new stamp makes them sign in again, and the token
+        // they get then carries the role they have now. A promotion rotates
+        // as well: the old token only claims less than the user may do, but
+        // one rule for every role change is simpler to trust than a
+        // judgement about which direction is harmless, and signing in again
+        // is a small price for a change an admin makes rarely.
+        //
+        // The linked customer and barber are not in the token, so a change
+        // to them leaves the stamp alone. Every check that uses them
+        // (AppointmentAccessService, and the controllers that look up the
+        // caller's own customer) reads them from the user's row on each
+        // request — straight from the database, or through the "users" cache
+        // that this update invalidates after its commit — so the very next
+        // request already acts on the new link, and a token from before has
+        // nothing stale to offer. Rotating for them would only sign the user
+        // out each time an admin links their account to a customer record.
+        var previousRole = user.UserRole;
+        var roleChanged = previousRole != dto.UserRole;
+
+        var revokeTokens = emailChanged || passwordChanged || deactivated || roleChanged;
 
         _mapper.Map(dto, user);
 
@@ -255,11 +280,15 @@ public class UsersService : BaseService, IUsersService
         if (revokeTokens)
         {
             await _stamps.InvalidateCacheAsync(id);
-            _logger.LogInformation(
-                deactivated
-                    ? "User {UserId} deactivated — tokens revoked"
-                    : "User {UserId} credentials changed — tokens revoked",
-                id);
+
+            if (deactivated)
+                _logger.LogInformation("User {UserId} deactivated — tokens revoked", id);
+            else if (roleChanged)
+                _logger.LogInformation(
+                    "User {UserId} role changed from {PreviousRole} to {Role} — tokens revoked",
+                    id, previousRole, user.UserRole);
+            else
+                _logger.LogInformation("User {UserId} credentials changed — tokens revoked", id);
         }
 
         await InvalidateAndNotifyAsync("users", "UsersChanged");
