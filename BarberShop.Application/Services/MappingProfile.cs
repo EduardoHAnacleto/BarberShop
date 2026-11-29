@@ -1,4 +1,4 @@
-﻿using AutoMapper;
+﻿﻿using AutoMapper;
 using BarberShop.Application.DTOs;
 using BarberShop.Domain.Models;
 
@@ -53,6 +53,14 @@ namespace BarberShop.Application.Services
                 {
                     opt.PreCondition(src => src.Status.HasValue);
                     opt.MapFrom(src => src.Status!.Value);
+                })
+                // Likewise omitted notes keep the booking's, and on a create
+                // leave the new booking's empty default (see
+                // AppointmentRequestDTO.ExtraDetails).
+                .ForMember(dest => dest.ExtraDetails, opt =>
+                {
+                    opt.PreCondition(src => src.ExtraDetails != null);
+                    opt.MapFrom(src => src.ExtraDetails!);
                 });
             CreateMap<Appointment, AppointmentResponseDTO>()
                 .ForMember(dest => dest.WorkerName,

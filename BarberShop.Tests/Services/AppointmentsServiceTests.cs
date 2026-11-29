@@ -2191,6 +2191,68 @@ public class AppointmentsServiceTests
         booking.ExtraDetails.Should().Be("Bring the beard oil", "the rest of the body is still applied");
     }
 
+    // The notes, like the status: a body that leaves them out keeps them,
+    // whoever sends it, while the rest of the body still applies. They used
+    // to default to an empty string, so any PUT without them wiped the notes.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Update_WhenTheBodyLeavesTheNotesOut_KeepsThem(bool isStaff)
+    {
+        var booking = Booking(1, "14:00");
+        booking.ExtraDetails = "Allergic to the blue shampoo";
+        SetupAppointments(booking);
+        SetupCalendar(1, booking);
+        var dto = System.Text.Json.JsonSerializer.Deserialize<AppointmentRequestDTO>(
+            """{ "workerId": 1, "customerId": 1, "serviceId": 1, "scheduledFor": "2026-07-10T15:00:00", "status": 0 }""",
+            new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web))!;
+
+        var result = await _sut.Update(1, dto, isStaff);
+
+        result.Success.Should().BeTrue();
+        booking.ScheduledFor.Should().Be(At("15:00"), "the rest of the body is still applied");
+        booking.ExtraDetails.Should().Be("Allergic to the blue shampoo");
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Update_WhenTheBodySendsEmptyNotes_ClearsThem(bool isStaff)
+    {
+        var booking = Booking(1, "14:00");
+        booking.ExtraDetails = "Allergic to the blue shampoo";
+        SetupAppointments(booking);
+        var dto = MakeRequestDTO(scheduledFor: At("14:00"));
+        dto.ExtraDetails = "";
+
+        var result = await _sut.Update(1, dto, isStaff);
+
+        result.Success.Should().BeTrue();
+        booking.ExtraDetails.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task Create_WhenTheBodyLeavesTheNotesOut_StoresEmptyNotes()
+    {
+        // The column is NOT NULL: a null mapped onto the new booking would
+        // fail the insert, not just read oddly.
+        _appointmentRepo
+            .Setup(r => r.AddAsync(
+                It.IsAny<Appointment>(),
+                It.IsAny<System.Linq.Expressions.Expression<Func<Appointment, object>>[]>()))
+            .ReturnsAsync((Appointment a,
+                System.Linq.Expressions.Expression<Func<Appointment, object>>[] _) => a);
+
+        var result = await _sut.Create(MakeRequestDTO());
+
+        result.Success.Should().BeTrue();
+        _appointmentRepo.Verify(r =>
+            r.AddAsync(
+                It.Is<Appointment>(a => a.ExtraDetails == string.Empty),
+                It.IsAny<System.Linq.Expressions.Expression<Func<Appointment, object>>[]>()),
+            Times.Once);
+    }
+
     // A booking that has already ended is skipped, as a Completed one always
     // was: left as it is, not returned, and no waitlist told about it. A
     // Deleted one used to be cancelled again, its CompletedAt restamped with

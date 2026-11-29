@@ -759,7 +759,9 @@ public class AppointmentsService : BaseService, IAppointmentsService
                     }
 
                     entity.ScheduledFor = dto.ScheduledFor;
-                    entity.ExtraDetails = dto.ExtraDetails;
+                    // Omitted notes are kept, as on a staff update.
+                    if (dto.ExtraDetails is not null)
+                        entity.ExtraDetails = dto.ExtraDetails;
                 }
 
                 // Moved to a different service, so a different thing is being

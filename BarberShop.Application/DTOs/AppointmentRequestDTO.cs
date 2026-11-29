@@ -19,7 +19,12 @@ public class AppointmentRequestDTO
     // customer's reschedule.
     public Status? Status { get; set; }
     public DateTime? CompletedAt { get; set; }
-    public string ExtraDetails { get; set; } = string.Empty;
+
+    // Null when the body leaves it out, and an update then keeps the
+    // booking's notes; an empty string clears them. It used to default to an
+    // empty string, so any PUT that did not mention the notes wiped them. A
+    // create reads null as no notes.
+    public string? ExtraDetails { get; set; }
 
     /// <summary>
     /// The token POST /api/customers returned with the customer this books
