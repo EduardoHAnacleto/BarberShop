@@ -57,6 +57,11 @@ namespace BarberShop.Application.Services
                 .ForMember(dest => dest.Id, opt => opt.Ignore())
                 // Never overwrite the revocation stamp from client input.
                 .ForMember(dest => dest.SecurityStamp, opt => opt.Ignore())
+                // Nor when the account was made: the server records that, as
+                // the user is first created (User.CreatedAt), and no request
+                // may change it. Taking it from the body reset it to the time
+                // of every edit.
+                .ForMember(dest => dest.CreatedAt, opt => opt.Ignore())
                 // An omitted IsActive (null) leaves the account as it is,
                 // rather than writing false over it — or true, as the DTO's
                 // old default did, which reactivated a switched-off account

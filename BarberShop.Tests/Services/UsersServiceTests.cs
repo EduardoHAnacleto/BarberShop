@@ -726,6 +726,41 @@ public class UsersServiceTests
         added.Should().ContainSingle().Which.UserRole.Should().Be(UserRoles.Admin);
     }
 
+    // =========================
+    // CreatedAt IS THE SERVER'S
+    // =========================
+    // UserRequestDTO carried a CreatedAt that defaulted to now, and the
+    // mapping copied it, so every edit — the admin users form never sends
+    // it — reset the account's creation date to the moment of the edit.
+
+    private static readonly DateTime MadeLongAgo = new(2024, 03, 01, 9, 30, 0, DateTimeKind.Utc);
+
+    [Theory]
+    [InlineData("""{ "email": "john@barbershop.com", "passwordHash": "", "userRole": 0, "isActive": true }""")]
+    [InlineData("""{ "email": "john@barbershop.com", "passwordHash": "", "userRole": 0, "isActive": true, "createdAt": "2030-01-01T00:00:00Z" }""")]
+    public async Task Update_NeverChangesWhenTheAccountWasCreated(string body)
+    {
+        var existing = MakeUser(1);
+        existing.CreatedAt = MadeLongAgo;
+        SetupUser(existing);
+
+        await _sut.Update(1, FromJson(body));
+
+        existing.CreatedAt.Should().Be(MadeLongAgo);
+    }
+
+    [Fact]
+    public async Task Create_RecordsWhenTheAccountWasCreated_WhateverTheBodySays()
+    {
+        var added = RecordAddedUsers();
+
+        await _sut.Create(FromJson(
+            """{ "email": "new@barbershop.com", "passwordHash": "password123", "createdAt": "2020-01-01T00:00:00Z" }"""));
+
+        added.Should().ContainSingle().Which.CreatedAt
+            .Should().BeCloseTo(DateTime.UtcNow, TimeSpan.FromMinutes(1));
+    }
+
     [Fact]
     public async Task Update_WhenUserNotFound_ReturnsSuccessWithNullData()
     {

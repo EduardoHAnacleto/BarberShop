@@ -24,6 +24,10 @@ public class UserRequestDTO
     // that leaves it out makes an active account (see UsersService.Create).
     public bool? IsActive { get; set; }
 
-    public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
+    // No CreatedAt: when the account was made is the server's to record, not
+    // the client's to say. It was here, defaulting to now, and mapped onto
+    // the user, so every edit through the admin users form — which never
+    // sends it — reset the account's creation date to the moment of the
+    // edit. The mapping ignores it as well (see MappingProfile).
     public DateTime? LockoutEnd { get; set; }
 }
