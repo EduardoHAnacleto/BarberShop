@@ -3,6 +3,7 @@ using BarberShop.Application.DTOs;
 using BarberShop.Application.Interfaces;
 using BarberShop.Application.Services;
 using BarberShop.Domain.Models;
+using BarberShop.Tests.Helpers;
 using FluentAssertions;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
@@ -384,5 +385,69 @@ public class CustomersServiceTests
 
         result.Success.Should().BeFalse();
         result.Error.Should().Contain("existing appointments");
+    }
+
+    // =========================
+    // CACHE
+    // =========================
+
+    // What the admin customers page went through: a customer is created
+    // while a load of the list is in flight, the push makes the page reload,
+    // and the reload must show the new customer. The in-flight load read the
+    // table before the insert and stores its result after Create has
+    // invalidated; with plain cache-aside the reload got that older list
+    // back for up to ten minutes. The cache is a real (in-memory) one here,
+    // so this also holds only while the "customers:all" key and the
+    // "customers" prefix that Create invalidates line up.
+    [Fact]
+    public async Task GetAllAsync_AfterACreateThatRacedAnInFlightLoad_ShowsTheNewCustomer()
+    {
+        // Arrange
+        var table = new List<Customer> { MakeCustomer(1, "John Doe") };
+        var loads = 0;
+        var firstLoadHasRead = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFirstLoad = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        _customerRepo
+            .Setup(r => r.GetAllAsync(
+                It.IsAny<System.Linq.Expressions.Expression<Func<Customer, bool>>>(),
+                It.IsAny<Func<IQueryable<Customer>, IOrderedQueryable<Customer>>>(),
+                It.IsAny<System.Linq.Expressions.Expression<Func<Customer, object>>[]>()))
+            .Returns(async () =>
+            {
+                var rows = table.ToList();
+                if (Interlocked.Increment(ref loads) == 1)
+                {
+                    firstLoadHasRead.SetResult();
+                    await releaseFirstLoad.Task;
+                }
+                return rows;
+            });
+        _customerRepo
+            .Setup(r => r.AddAsync(
+                It.IsAny<Customer>(),
+                It.IsAny<System.Linq.Expressions.Expression<Func<Customer, object>>[]>()))
+            .Callback((Customer c, System.Linq.Expressions.Expression<Func<Customer, object>>[] _) => table.Add(c))
+            .ReturnsAsync((Customer c,
+                System.Linq.Expressions.Expression<Func<Customer, object>>[] _) => c);
+
+        var sut = new CustomersService(
+            _uow.Object, _mapper, new InMemoryRedisService(), _notifications.Object,
+            NullLogger<CustomersService>.Instance);
+
+        // Act
+        var inFlight = sut.GetAllAsync();
+        await firstLoadHasRead.Task;
+
+        var created = await sut.Create(MakeCustomerDTO("Jane Doe"));
+
+        releaseFirstLoad.SetResult();
+        await inFlight;
+
+        var reload = await sut.GetAllAsync();
+
+        // Assert
+        created.Success.Should().BeTrue();
+        reload.Select(c => c.Name).Should().Equal("John Doe", "Jane Doe");
     }
 }
