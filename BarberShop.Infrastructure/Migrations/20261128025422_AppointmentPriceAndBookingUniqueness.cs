@@ -24,6 +24,24 @@ namespace BarberShop.Infrastructure.Migrations
                 nullable: false,
                 defaultValue: 0m);
 
+            // Added by hand; the generator does not write data migrations.
+            //
+            // The column arrives as 0 on every existing booking, and reports
+            // now sum this column instead of the live price list, so without
+            // this `dotnet ef database update` would zero the shop's entire
+            // revenue history in one step. The current price is the best
+            // available estimate of what each past booking was worth — it is
+            // what the old reports computed — so nothing moves at the moment
+            // of the change; it only stops moving afterwards. database/
+            // schema.sql backfills the same way for databases built from it.
+            migrationBuilder.Sql(
+                """
+                UPDATE a
+                SET a.[AppointmentServicePrice] = s.[ServicePrice]
+                FROM [Appointments] a
+                INNER JOIN [Services] s ON s.[ServiceId] = a.[AppointmentServiceId];
+                """);
+
             migrationBuilder.CreateIndex(
                 name: "UX_Appointments_Worker_ScheduledFor_Active",
                 table: "Appointments",
