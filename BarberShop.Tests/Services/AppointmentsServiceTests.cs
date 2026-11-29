@@ -923,7 +923,7 @@ public class AppointmentsServiceTests
             .ReturnsAsync(entity);
 
         // Act
-        var result = await _sut.Update(1, dto, canChangeStatus: true);
+        var result = await _sut.Update(1, dto, isStaff: true);
 
         // Assert
         result.Success.Should().BeTrue();
@@ -953,13 +953,105 @@ public class AppointmentsServiceTests
             .ReturnsAsync(entity);
         var dto = MakeRequestDTO(Status.Completed, DateTime.Parse("2026-07-11T10:00:00"));
 
-        var result = await _sut.Update(1, dto, canChangeStatus: false);
+        var result = await _sut.Update(1, dto, isStaff: false);
 
         result.Success.Should().BeTrue();
         entity.Status.Should().Be(Status.Scheduled);
         entity.CompletedAt.Should().BeNull();
         entity.ScheduledFor.Should().Be(DateTime.Parse("2026-07-11T10:00:00"));
         result.Data!.Status.Should().Be(Status.Scheduled);
+    }
+
+    [Fact]
+    public async Task Update_ByTheBookingsCustomer_KeepsTheStoredCustomerWorkerAndService()
+    {
+        // Only the status used to be held back for a non-staff caller. The
+        // customer could still PUT their booking onto another customer's
+        // record (someone else's history, loyalty count and reminder emails),
+        // to another barber, or to a cheaper service at the old price. /my
+        // changes the time and nothing else, so nothing else is taken.
+        var entity = MakeAppointment(1, Status.Scheduled, DateTime.Parse("2026-07-10T14:00:00"));
+        entity.ServicePrice = 35m;
+        _appointmentRepo
+            .Setup(r => r.GetByIdAsync(
+                1,
+                It.IsAny<System.Linq.Expressions.Expression<Func<Appointment, object>>[]>()))
+            .ReturnsAsync(entity);
+        _serviceRepo
+            .Setup(r => r.GetByIdAsync(
+                2,
+                It.IsAny<System.Linq.Expressions.Expression<Func<Service, object>>[]>()))
+            .ReturnsAsync(new Service { Id = 2, Name = "Beard", Duration = 20, Price = 5 });
+        var dto = MakeRequestDTO(scheduledFor: DateTime.Parse("2026-07-11T10:00:00"));
+        dto.CustomerId = 2;
+        dto.WorkerId = 2;
+        dto.ServiceId = 2;
+        dto.ExtraDetails = "Running five minutes late";
+
+        var result = await _sut.Update(1, dto, isStaff: false);
+
+        result.Success.Should().BeTrue();
+        entity.CustomerId.Should().Be(1);
+        entity.WorkerId.Should().Be(1);
+        entity.ServiceId.Should().Be(1);
+        entity.ServicePrice.Should().Be(35m);
+        // What the customer may change still changes.
+        entity.ScheduledFor.Should().Be(DateTime.Parse("2026-07-11T10:00:00"));
+        entity.ExtraDetails.Should().Be("Running five minutes late");
+        // And only the calendar the booking is on was locked.
+        _locksTaken.Should().Equal("appointments:worker:1");
+    }
+
+    [Fact]
+    public async Task Update_ByTheBookingsCustomer_ChecksTheStoredWorkersCalendar_NotTheOneInTheBody()
+    {
+        // The time is checked against the worker the booking will actually
+        // be with. Checking the body's worker instead would let a customer
+        // name a free barber and land on a busy one.
+        var entity = MakeAppointment(1, Status.Scheduled, DateTime.Parse("2026-07-10T12:00:00"));
+        _appointmentRepo
+            .Setup(r => r.GetByIdAsync(
+                1,
+                It.IsAny<System.Linq.Expressions.Expression<Func<Appointment, object>>[]>()))
+            .ReturnsAsync(entity);
+        SetupExistingAppointment("14:00", 30); // worker 1 is busy at 14:00
+        var dto = MakeRequestDTO(scheduledFor: DateTime.Parse("2026-07-10T14:00:00"));
+        dto.WorkerId = 2; // worker 2 is free
+
+        var result = await _sut.Update(1, dto, isStaff: false);
+
+        result.Success.Should().BeFalse();
+        result.Error.Should().Be("This time slot is no longer available");
+        ShouldHaveStagedNothing();
+    }
+
+    [Fact]
+    public async Task Update_ByStaff_MayMoveTheBookingToAnotherCustomerWorkerAndService()
+    {
+        var entity = MakeAppointment(1, Status.Scheduled, DateTime.Parse("2026-07-10T14:00:00"));
+        _appointmentRepo
+            .Setup(r => r.GetByIdAsync(
+                1,
+                It.IsAny<System.Linq.Expressions.Expression<Func<Appointment, object>>[]>()))
+            .ReturnsAsync(entity);
+        _serviceRepo
+            .Setup(r => r.GetByIdAsync(
+                2,
+                It.IsAny<System.Linq.Expressions.Expression<Func<Service, object>>[]>()))
+            .ReturnsAsync(new Service { Id = 2, Name = "Beard", Duration = 20, Price = 20 });
+        var dto = MakeRequestDTO(Status.OnGoing, DateTime.Parse("2026-07-10T14:00:00"));
+        dto.CustomerId = 2;
+        dto.WorkerId = 2;
+        dto.ServiceId = 2;
+
+        var result = await _sut.Update(1, dto, isStaff: true);
+
+        result.Success.Should().BeTrue();
+        entity.CustomerId.Should().Be(2);
+        entity.WorkerId.Should().Be(2);
+        entity.ServiceId.Should().Be(2);
+        entity.ServicePrice.Should().Be(20m);
+        entity.Status.Should().Be(Status.OnGoing);
     }
 
     [Fact]
@@ -982,7 +1074,7 @@ public class AppointmentsServiceTests
         var dto = MakeRequestDTO(scheduledFor: entity.ScheduledFor);
         dto.ServiceId = 2;
 
-        var result = await _sut.Update(1, dto, canChangeStatus: true);
+        var result = await _sut.Update(1, dto, isStaff: true);
 
         result.Success.Should().BeTrue();
         entity.ServiceId.Should().Be(2);
@@ -1003,7 +1095,7 @@ public class AppointmentsServiceTests
             .ReturnsAsync(entity);
         var dto = MakeRequestDTO(Status.Completed, DateTime.Parse("2026-07-10T15:00:00"));
 
-        var result = await _sut.Update(1, dto, canChangeStatus: true);
+        var result = await _sut.Update(1, dto, isStaff: true);
 
         result.Success.Should().BeTrue();
         entity.ServicePrice.Should().Be(30m);
@@ -1025,7 +1117,7 @@ public class AppointmentsServiceTests
         var originalTime = entity.ScheduledFor;
 
         // Act
-        var result = await _sut.Update(1, dto, canChangeStatus: true);
+        var result = await _sut.Update(1, dto, isStaff: true);
 
         // Assert
         result.Success.Should().BeFalse();
@@ -1054,7 +1146,7 @@ public class AppointmentsServiceTests
         var dto = MakeRequestDTO(scheduledFor: DateTime.Parse("2026-07-10T14:00:00"));
 
         // Act
-        var result = await _sut.Update(50, dto, canChangeStatus: true);
+        var result = await _sut.Update(50, dto, isStaff: true);
 
         // Assert
         result.Success.Should().BeTrue();
@@ -1076,7 +1168,7 @@ public class AppointmentsServiceTests
             .ReturnsAsync(entity);
 
         var result = await _sut.Update(
-            1, MakeRequestDTO(scheduledFor: DateTime.Parse("2026-07-10T16:00:00")), canChangeStatus: true);
+            1, MakeRequestDTO(scheduledFor: DateTime.Parse("2026-07-10T16:00:00")), isStaff: true);
 
         result.Success.Should().BeTrue();
         calendarReads.Should().NotBeEmpty().And.OnlyContain(held => held == "appointments:worker:1");
@@ -1096,7 +1188,7 @@ public class AppointmentsServiceTests
         var dto = MakeRequestDTO(scheduledFor: entity.ScheduledFor);
         dto.WorkerId = 2;
 
-        var result = await _sut.Update(1, dto, canChangeStatus: true);
+        var result = await _sut.Update(1, dto, isStaff: true);
 
         result.Success.Should().BeTrue();
         _locksTaken.Should().BeEquivalentTo("appointments:worker:1", "appointments:worker:2");
@@ -1120,7 +1212,7 @@ public class AppointmentsServiceTests
         var dto = MakeRequestDTO(scheduledFor: entity.ScheduledFor);
         dto.WorkerId = 2;
 
-        var result = await _sut.Update(1, dto, canChangeStatus: true);
+        var result = await _sut.Update(1, dto, isStaff: true);
 
         result.Success.Should().BeFalse();
         result.Error.Should().Be("This time slot is no longer available");
@@ -1148,7 +1240,7 @@ public class AppointmentsServiceTests
         var dto = MakeRequestDTO(scheduledFor: entity.ScheduledFor);
         dto.ServiceId = 2;
 
-        var result = await _sut.Update(1, dto, canChangeStatus: true);
+        var result = await _sut.Update(1, dto, isStaff: true);
 
         result.Success.Should().BeFalse();
         result.Error.Should().Be("This time slot is no longer available");
@@ -1175,7 +1267,7 @@ public class AppointmentsServiceTests
             });
 
         var act = () => _sut.Update(
-            1, MakeRequestDTO(scheduledFor: DateTime.Parse("2026-07-10T16:00:00")), canChangeStatus: true);
+            1, MakeRequestDTO(scheduledFor: DateTime.Parse("2026-07-10T16:00:00")), isStaff: true);
 
         (await act.Should().ThrowAsync<ConcurrencyConflictException>())
             .Which.LockNotAcquired.Should().BeFalse();
@@ -1192,7 +1284,7 @@ public class AppointmentsServiceTests
             .ReturnsAsync(MakeAppointment(1));
         _lockFailure = new ConcurrencyConflictException("lock timed out") { LockNotAcquired = true };
 
-        var act = () => _sut.Update(1, MakeRequestDTO(), canChangeStatus: true);
+        var act = () => _sut.Update(1, MakeRequestDTO(), isStaff: true);
 
         await act.Should().ThrowAsync<ConcurrencyConflictException>();
         ShouldHaveStagedNothing();
@@ -1214,7 +1306,7 @@ public class AppointmentsServiceTests
         dto.ServiceId = 404;
         dto.ExtraDetails = "edited";
 
-        var result = await _sut.Update(1, dto, canChangeStatus: true);
+        var result = await _sut.Update(1, dto, isStaff: true);
 
         result.Success.Should().BeFalse();
         result.Error.Should().Be("Service not found");
@@ -1239,7 +1331,7 @@ public class AppointmentsServiceTests
             .ReturnsAsync(entity);
 
         // Act
-        await _sut.Update(1, dto, canChangeStatus: true);
+        await _sut.Update(1, dto, isStaff: true);
 
         // Assert
         entity.CompletedAt.Should().NotBeNull();
@@ -1262,7 +1354,7 @@ public class AppointmentsServiceTests
             .ReturnsAsync(entity);
 
         // Act
-        await _sut.Update(1, dto, canChangeStatus: true);
+        await _sut.Update(1, dto, isStaff: true);
 
         // Assert
         entity.CompletedAt.Should().Be(completedAt);
@@ -1279,7 +1371,7 @@ public class AppointmentsServiceTests
             .ReturnsAsync((Appointment?)null);
 
         // Act
-        var result = await _sut.Update(99, MakeRequestDTO(), canChangeStatus: true);
+        var result = await _sut.Update(99, MakeRequestDTO(), isStaff: true);
 
         // Assert
         result.Success.Should().BeTrue();
@@ -1810,7 +1902,7 @@ public class AppointmentsServiceTests
             .ReturnsAsync(existing);
 
         var dto = MakeRequestDTO(scheduledFor: _now.AddHours(-2));
-        var result = await _sut.Update(1, dto, canChangeStatus: true);
+        var result = await _sut.Update(1, dto, isStaff: true);
 
         result.Success.Should().BeFalse();
         result.Error.Should().Contain("already passed");
@@ -1830,7 +1922,7 @@ public class AppointmentsServiceTests
         var dto = MakeRequestDTO(scheduledFor: past);
         dto.Status = Status.Completed;
 
-        var result = await _sut.Update(1, dto, canChangeStatus: true);
+        var result = await _sut.Update(1, dto, isStaff: true);
 
         result.Success.Should().BeTrue();
     }

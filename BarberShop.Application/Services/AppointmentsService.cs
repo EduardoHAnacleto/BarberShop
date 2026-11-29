@@ -517,7 +517,7 @@ public class AppointmentsService : BaseService, IAppointmentsService
     // UPDATE
     // =========================
     public async Task<Result<AppointmentResponseDTO>> Update(
-        int id, AppointmentRequestDTO dto, bool canChangeStatus)
+        int id, AppointmentRequestDTO dto, bool isStaff)
     {
         using var span = _activitySource.StartActivity("UpdateAppointment");
         span?.SetTag("appointment.id", id);
@@ -543,6 +543,17 @@ public class AppointmentsService : BaseService, IAppointmentsService
         var lockedWorkerId = current.WorkerId;
         var statusBefore = current.Status;
 
+        // Staff (an admin, or the barber the booking is with) may change
+        // anything on it. The booking's own customer may PUT it too — /my
+        // reschedules through this endpoint — but what they are moving is
+        // *their* booking with *this* barber for *this* service: the portal
+        // offers a new date and time, nothing else, and sends the stored
+        // worker, service and customer back as they are. So for them only the
+        // time and the notes are taken from the body; see the mapping below.
+        // Hence also which calendar a customer's reschedule lands on: the one
+        // the booking is already on, whatever the body names.
+        var targetWorkerId = isStaff ? dto.WorkerId : lockedWorkerId;
+
         // A reschedule checks the target worker's calendar and then writes
         // to it, the same check-then-write Create does, and it races the same
         // way: two requests moving bookings onto overlapping times of one
@@ -552,7 +563,7 @@ public class AppointmentsService : BaseService, IAppointmentsService
         // to B and one from B to A cannot each hold one and wait for the
         // other.
         var outcome = await _uow.RunLockedAsync(
-            [WorkerCalendarLock(lockedWorkerId), WorkerCalendarLock(dto.WorkerId)],
+            [WorkerCalendarLock(lockedWorkerId), WorkerCalendarLock(targetWorkerId)],
             async () =>
             {
                 var entity = await _uow.Appointments.GetByIdAsync(id);
@@ -568,6 +579,11 @@ public class AppointmentsService : BaseService, IAppointmentsService
                 if (entity.WorkerId != lockedWorkerId)
                     throw new ConcurrencyConflictException(
                         $"Appointment {id} moved from worker {lockedWorkerId} to {entity.WorkerId} while this update waited for its lock.");
+
+                // The service this booking will have once saved (its worker is
+                // targetWorkerId): the body's for staff, the stored one for
+                // anyone else.
+                var serviceId = isStaff ? dto.ServiceId : entity.ServiceId;
 
                 // Only when the time actually moves. Admins legitimately update
                 // a past appointment to mark it Completed or No-show, and that
@@ -592,11 +608,11 @@ public class AppointmentsService : BaseService, IAppointmentsService
                 // never counts as a conflict against itself.
                 var slotMoves =
                     dto.ScheduledFor != entity.ScheduledFor ||
-                    dto.WorkerId != entity.WorkerId ||
-                    dto.ServiceId != entity.ServiceId;
+                    targetWorkerId != entity.WorkerId ||
+                    serviceId != entity.ServiceId;
 
                 if (slotMoves &&
-                    await HasConflictAsync(dto.WorkerId, dto.ServiceId, dto.ScheduledFor, id))
+                    await HasConflictAsync(targetWorkerId, serviceId, dto.ScheduledFor, id))
                 {
                     _logger.LogWarning(
                         "Appointment {AppointmentId} reschedule rejected — slot taken at {ScheduledFor}",
@@ -609,34 +625,52 @@ public class AppointmentsService : BaseService, IAppointmentsService
                 // staged, since whatever is staged when the delegate returns
                 // is saved.
                 Service? newService = null;
-                if (dto.ServiceId != entity.ServiceId)
+                if (serviceId != entity.ServiceId)
                 {
-                    newService = await _uow.Services.GetByIdAsync(dto.ServiceId);
+                    newService = await _uow.Services.GetByIdAsync(serviceId);
                     if (newService is null)
                     {
                         _logger.LogWarning(
                             "Appointment update rejected — ServiceId {ServiceId} does not exist",
-                            dto.ServiceId);
+                            serviceId);
                         return Result<Appointment?>.Fail("Service not found");
                     }
                 }
 
-                var previousStatus = entity.Status;
-                _mapper.Map(dto, entity);
-
-                // The owning customer may PUT their booking too — /my
-                // reschedules through this endpoint — so the status in the
-                // body is only honoured for an admin or the assigned worker.
-                // For anyone else the stored one stands, which is also what
-                // the client portal always sends back. Ignored rather than
-                // refused so a reschedule built from a slightly stale copy of
-                // the booking still goes through.
-                if (!canChangeStatus && entity.Status != previousStatus)
+                if (isStaff)
                 {
-                    _logger.LogWarning(
-                        "Appointment {AppointmentId} update kept status {Status} — the caller asked for {Requested} but may not change it",
-                        id, previousStatus, dto.Status);
-                    entity.Status = previousStatus;
+                    _mapper.Map(dto, entity);
+                }
+                else
+                {
+                    // The customer's reschedule: the new time, and the notes,
+                    // which are theirs. Copied field by field rather than
+                    // mapped and then partly undone, so a field added to the
+                    // request later is not editable by customers by default.
+                    //
+                    // Everything else in the body is ignored. The status,
+                    // because it is the shop's record of what happened —
+                    // Completed counts as revenue and a loyalty visit and
+                    // opens a review. The worker and the service, because the
+                    // portal never changes them (see above). And the customer
+                    // above all: with it a customer could move their booking
+                    // onto someone else's customer record — into another
+                    // person's history, loyalty count and reminder emails.
+                    // Ignored rather than refused, so a reschedule built from
+                    // a slightly stale copy of the booking still goes through.
+                    if (dto.CustomerId != entity.CustomerId ||
+                        dto.WorkerId != entity.WorkerId ||
+                        dto.ServiceId != entity.ServiceId ||
+                        dto.Status != entity.Status)
+                    {
+                        _logger.LogWarning(
+                            "Appointment {AppointmentId} update kept customer {CustomerId}, worker {WorkerId}, service {ServiceId} and status {Status} — the caller asked for {RequestedCustomerId}, {RequestedWorkerId}, {RequestedServiceId} and {RequestedStatus} but may only change the time",
+                            id, entity.CustomerId, entity.WorkerId, entity.ServiceId, entity.Status,
+                            dto.CustomerId, dto.WorkerId, dto.ServiceId, dto.Status);
+                    }
+
+                    entity.ScheduledFor = dto.ScheduledFor;
+                    entity.ExtraDetails = dto.ExtraDetails;
                 }
 
                 // Moved to a different service, so a different thing is being
