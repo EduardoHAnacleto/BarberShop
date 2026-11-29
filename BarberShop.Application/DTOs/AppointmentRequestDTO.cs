@@ -12,4 +12,12 @@ public class AppointmentRequestDTO
     public Status Status { get; set; }
     public DateTime? CompletedAt { get; set; }
     public string ExtraDetails { get; set; } = string.Empty;
+
+    /// <summary>
+    /// The token POST /api/customers returned with the customer this books
+    /// for, when the caller is neither staff nor that customer's own user
+    /// (see IAppointmentAccessService.CanBookForCustomerAsync). Read only
+    /// when booking; an update ignores it.
+    /// </summary>
+    public string? BookingToken { get; set; }
 }

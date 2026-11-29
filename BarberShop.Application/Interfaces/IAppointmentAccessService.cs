@@ -19,4 +19,24 @@ public interface IAppointmentAccessService
     /// the appointment, never the customer who booked it.
     /// </summary>
     Task<bool> CanChangeStatusAsync(int callerUserId, bool isAdmin, int appointmentId);
+
+    /// <summary>
+    /// Whether the caller is staff: an admin, or a user linked to a worker
+    /// record. There is no Worker role — a barber signs in as a user whose
+    /// record names their worker, which is how CanChangeStatusAsync knows
+    /// them too. <paramref name="callerUserId"/> is null for an anonymous
+    /// caller.
+    /// </summary>
+    Task<bool> IsStaffAsync(int? callerUserId, bool isAdmin);
+
+    /// <summary>
+    /// Whether the caller may book for <paramref name="customerId"/>. Staff
+    /// may book for anyone, and a signed-in user for the customer their own
+    /// user record links. Anyone else — another signed-in user, or an
+    /// anonymous visitor — needs a booking token for that customer, which
+    /// POST /api/customers gave whoever created it (IBookingTokenService).
+    /// <paramref name="callerUserId"/> is null for an anonymous caller.
+    /// </summary>
+    Task<bool> CanBookForCustomerAsync(
+        int? callerUserId, bool isAdmin, int customerId, string? bookingToken);
 }
