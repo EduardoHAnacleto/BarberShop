@@ -22,6 +22,7 @@ public class AuthServiceTests
     private readonly Mock<IRedisService> _redis;
     private readonly Mock<IEmailService> _emailService;
     private readonly Mock<IGoogleTokenValidator> _google;
+    private readonly Mock<INotificationPublisher> _notifications;
     private readonly TokenService _tokenService;
     private readonly IConfiguration _config;
     private readonly AuthService _sut;
@@ -57,6 +58,12 @@ public class AuthServiceTests
         // Google test that forgot to set it up fails loudly.
         _google = new Mock<IGoogleTokenValidator>();
 
+        // Signup and unlock tell admin pages that are already open to
+        // refetch, as every UsersService/CustomersService write does.
+        _notifications = new Mock<INotificationPublisher>();
+        _notifications.Setup(n => n.PublishAsync(It.IsAny<string>(), It.IsAny<string>()))
+            .Returns(Task.CompletedTask);
+
         _config = BuildConfig(googleClientId: GoogleClientId);
         _tokenService = new TokenService(_config);
 
@@ -68,7 +75,8 @@ public class AuthServiceTests
             _stamps.Object,
             _emailService.Object,
             _redis.Object,
-            _google.Object);
+            _google.Object,
+            _notifications.Object);
     }
 
     private const string GoogleClientId = "test-client-id.apps.googleusercontent.com";
@@ -968,7 +976,8 @@ public class AuthServiceTests
             _stamps.Object,
             _emailService.Object,
             _redis.Object,
-            _google.Object);
+            _google.Object,
+            _notifications.Object);
 
         // Act
         var result = await sut.GoogleLoginAsync(new GoogleLoginDTO { IdToken = "any-token" });
@@ -995,7 +1004,8 @@ public class AuthServiceTests
             _redis.Object,
             // The real validator, so the default implementation is shown to
             // reject a malformed token (it fails parsing, before any network).
-            new GoogleTokenValidator());
+            new GoogleTokenValidator(),
+            _notifications.Object);
 
         // Act — "bad-token" will cause GoogleJsonWebSignature.ValidateAsync to throw
         var result = await sut.GoogleLoginAsync(new GoogleLoginDTO { IdToken = "bad-token" });
@@ -1213,5 +1223,152 @@ public class AuthServiceTests
         result.Success.Should().BeFalse();
         result.Error.Should().Be("Google account email is not verified");
         _userRepo.Verify(r => r.GetByEmailAsync(It.IsAny<string>()), Times.Never);
+    }
+
+    // =========================
+    // CHANGE EVENTS FOR OPEN ADMIN PAGES
+    // =========================
+    // UsersService and CustomersService publish UsersChanged /
+    // CustomersChanged on every write, and the admin pages refetch on them.
+    // Signup and unlock write those rows from AuthService instead, and
+    // published nothing, so a page already open never showed the change.
+
+    private void SetupSignalRDown() =>
+        _notifications.Setup(n => n.PublishAsync(It.IsAny<string>(), It.IsAny<string>()))
+            .ThrowsAsync(new InvalidOperationException("hub unavailable"));
+
+    // The order the cache and the hubs were touched in.
+    private List<string> RecordCacheAndEventOrder()
+    {
+        var calls = new List<string>();
+        _redis.Setup(r => r.InvalidateByPrefixAsync(It.IsAny<string>()))
+            .Callback((string prefix) => calls.Add($"invalidate {prefix}"))
+            .Returns(Task.CompletedTask);
+        _notifications.Setup(n => n.PublishAsync(It.IsAny<string>(), It.IsAny<string>()))
+            .Callback((string channel, string eventName) => calls.Add($"publish {channel} {eventName}"))
+            .Returns(Task.CompletedTask);
+        return calls;
+    }
+
+    [Fact]
+    public async Task RegisterAsync_TellsOpenAdminPagesThatUsersAndCustomersChanged_AfterClearingTheirCaches()
+    {
+        // After, not before: the event makes the page refetch, and a refetch
+        // that beats the invalidation is served the stale cached list.
+        SetupSuccessfulRegistration();
+        var calls = RecordCacheAndEventOrder();
+
+        var result = await _sut.RegisterAsync(MakeRegisterDTO());
+
+        result.Success.Should().BeTrue();
+        calls.Should().Equal(
+            "invalidate users",
+            "invalidate customers",
+            "publish users UsersChanged",
+            "publish customers CustomersChanged");
+    }
+
+    [Fact]
+    public async Task RegisterAsync_WhenSignalRFails_StillSucceeds()
+    {
+        // The account is committed by then; a hub hiccup must not report it
+        // as a failed registration.
+        SetupSuccessfulRegistration();
+        SetupSignalRDown();
+
+        var result = await _sut.RegisterAsync(MakeRegisterDTO());
+
+        result.Success.Should().BeTrue();
+        result.Data!.Token.Should().NotBeNullOrEmpty();
+        // One failure does not stop the other event from being tried.
+        _notifications.Verify(n => n.PublishAsync("users", "UsersChanged"), Times.Once);
+        _notifications.Verify(n => n.PublishAsync("customers", "CustomersChanged"), Times.Once);
+    }
+
+    [Fact]
+    public async Task RegisterAsync_WhenTheEmailIsTaken_PublishesNothing()
+    {
+        _userRepo.Setup(r => r.GetByEmailAsync("john@barbershop.com")).ReturnsAsync(MakeUser());
+
+        await _sut.RegisterAsync(MakeRegisterDTO());
+
+        _notifications.Verify(n => n.PublishAsync(It.IsAny<string>(), It.IsAny<string>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task GoogleLoginAsync_FirstTimeSignIn_TellsOpenAdminPagesThatUsersAndCustomersChanged()
+    {
+        SetupGoogleIdentity();
+        CaptureSignup();
+        var calls = RecordCacheAndEventOrder();
+
+        var result = await _sut.GoogleLoginAsync(MakeGoogleLoginDTO());
+
+        result.Success.Should().BeTrue();
+        calls.Should().Equal(
+            "invalidate users",
+            "invalidate customers",
+            "publish users UsersChanged",
+            "publish customers CustomersChanged");
+    }
+
+    [Fact]
+    public async Task GoogleLoginAsync_FirstTimeSignIn_WhenSignalRFails_StillSignsIn()
+    {
+        SetupGoogleIdentity();
+        CaptureSignup();
+        SetupSignalRDown();
+
+        var result = await _sut.GoogleLoginAsync(MakeGoogleLoginDTO());
+
+        result.Success.Should().BeTrue();
+        result.Data!.Token.Should().NotBeNullOrEmpty();
+    }
+
+    [Fact]
+    public async Task GoogleLoginAsync_ReturningUser_PublishesNothing()
+    {
+        // Nothing an admin page lists has changed.
+        SetupGoogleIdentity();
+        var user = MakeUser(email: "ana.lima@gmail.com");
+        user.GoogleId = "google-subject-123";
+        _userRepo.Setup(r => r.GetByEmailAsync("ana.lima@gmail.com")).ReturnsAsync(user);
+
+        await _sut.GoogleLoginAsync(MakeGoogleLoginDTO());
+
+        _notifications.Verify(n => n.PublishAsync(It.IsAny<string>(), It.IsAny<string>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task UnlockUserAsync_TellsOpenAdminPagesThatUsersChanged_AfterClearingTheCache()
+    {
+        var user = MakeUser(failedAttempts: 5, lockoutEnd: DateTime.UtcNow.AddMinutes(10));
+        _userRepo
+            .Setup(r => r.GetByIdAsync(
+                1,
+                It.IsAny<System.Linq.Expressions.Expression<Func<User, object>>[]>()))
+            .ReturnsAsync(user);
+        var calls = RecordCacheAndEventOrder();
+
+        await _sut.UnlockUserAsync(1);
+
+        calls.Should().Equal("invalidate users", "publish users UsersChanged");
+    }
+
+    [Fact]
+    public async Task UnlockUserAsync_WhenSignalRFails_StillReportsTheUnlock()
+    {
+        var user = MakeUser(failedAttempts: 5, lockoutEnd: DateTime.UtcNow.AddMinutes(10));
+        _userRepo
+            .Setup(r => r.GetByIdAsync(
+                1,
+                It.IsAny<System.Linq.Expressions.Expression<Func<User, object>>[]>()))
+            .ReturnsAsync(user);
+        SetupSignalRDown();
+
+        var result = await _sut.UnlockUserAsync(1);
+
+        result.Success.Should().BeTrue();
+        result.Data.Should().BeTrue();
     }
 }

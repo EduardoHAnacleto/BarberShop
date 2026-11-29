@@ -57,6 +57,7 @@ public class AuthService : IAuthService
     private readonly IEmailService _email;
     private readonly IRedisService _redis;
     private readonly IGoogleTokenValidator _google;
+    private readonly INotificationPublisher _notifications;
 
     public AuthService(
         IUnitOfWork uow,
@@ -66,7 +67,8 @@ public class AuthService : IAuthService
         ISecurityStampService stamps,
         IEmailService email,
         IRedisService redis,
-        IGoogleTokenValidator google)
+        IGoogleTokenValidator google,
+        INotificationPublisher notifications)
     {
         _uow = uow;
         _token = token;
@@ -76,6 +78,7 @@ public class AuthService : IAuthService
         _email = email;
         _redis = redis;
         _google = google;
+        _notifications = notifications;
     }
 
     // =========================
@@ -300,9 +303,9 @@ public class AuthService : IAuthService
             }
 
             // After the try, not inside it: the account exists now, and a
-            // cache hiccup must not be reported as a failed sign-in. See
-            // InvalidateSignupCachesAsync.
-            await InvalidateSignupCachesAsync();
+            // cache or SignalR hiccup must not be reported as a failed
+            // sign-in. See AnnounceSignupAsync.
+            await AnnounceSignupAsync();
         }
         else
         {
@@ -418,7 +421,7 @@ public class AuthService : IAuthService
         // Committed. Everything from here on runs for an account that exists,
         // so none of it may turn into "Registration failed" — the user would
         // retry and be told the email is already registered.
-        await InvalidateSignupCachesAsync();
+        await AnnounceSignupAsync();
 
         // Registration has no "remember me" choice, so the session starts
         // with the short default lifetime; signing in afterwards is where
@@ -439,20 +442,55 @@ public class AuthService : IAuthService
     }
 
     /// <summary>
-    /// Drops the cached admin lists a self-service signup has just made stale.
+    /// Drops the cached admin lists a self-service signup has just made stale,
+    /// then tells the admin pages already showing them to refetch.
     ///
-    /// Both of them. UsersService and CustomersService invalidate their own
+    /// Both lists. UsersService and CustomersService invalidate their own
     /// prefixes on their own writes, but register and first-time Google
     /// sign-in create a User *and* a Customer from here, outside either
     /// service — and only "users" used to be cleared, so the admin customers
     /// list went on missing every new client for up to ten minutes.
+    ///
+    /// And the change events, which those services publish on their writes
+    /// and these paths never did: an admin with the users or customers page
+    /// open did not see a new client appear until they reloaded. Published
+    /// after the invalidation, so the refetch they trigger reads fresh data.
     ///
     /// Best-effort, because it runs after the commit. Redis being briefly
     /// unreachable used to surface as "Registration failed. Please try
     /// again." for an account that had in fact been created, and the retry
     /// then answered "This email is already registered."
     /// </summary>
-    private Task InvalidateSignupCachesAsync() => InvalidateAfterCommitAsync("users", "customers");
+    private async Task AnnounceSignupAsync()
+    {
+        await InvalidateAfterCommitAsync("users", "customers");
+        await NotifyAfterCommitAsync(("users", "UsersChanged"), ("customers", "CustomersChanged"));
+    }
+
+    /// <summary>
+    /// Publishes change events after a write that has already been committed,
+    /// the same way the other services do through BaseService — but without
+    /// letting a SignalR failure report the write itself as failed. An admin
+    /// page that misses an event is stale until its next reload; a false
+    /// failure sends the user to retry something that already happened. Each
+    /// event is attempted even if an earlier one throws.
+    /// </summary>
+    private async Task NotifyAfterCommitAsync(params (string Channel, string EventName)[] events)
+    {
+        foreach (var (channel, eventName) in events)
+        {
+            try
+            {
+                await _notifications.PublishAsync(channel, eventName);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex,
+                    "Could not publish {EventName} on {Channel} after a committed write; open pages refresh on their next load",
+                    eventName, channel);
+            }
+        }
+    }
 
     /// <summary>
     /// Drops cached lists after a write that has already been committed,
@@ -684,6 +722,12 @@ public class AuthService : IAuthService
         // The lockout transitions in LoginAsync invalidate for the same
         // reason; this was the one write to lockout state that did not.
         await InvalidateAfterCommitAsync("users");
+
+        // The admin who clicked refetches anyway; anyone else with the users
+        // page open did not, and went on seeing the account as locked. Every
+        // UsersService write publishes this; the unlock, written here, did
+        // not.
+        await NotifyAfterCommitAsync(("users", "UsersChanged"));
 
         _accountsUnlocked.Add(1);
 
