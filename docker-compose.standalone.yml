@@ -351,10 +351,15 @@ services:
               (6, 1, '10:30', '16:00', NULL,     NULL      );
           END
 
+          -- Admin user, password Admin@123 (as in database/schema.sql). Every
+          -- dollar sign in the hash is written backslash-dollar-dollar: compose
+          -- turns the double dollar into one, and the backslash stops bash,
+          -- which reads this string in double quotes, from expanding the dollar
+          -- and the digits after it as positional parameters, which are empty.
           IF NOT EXISTS (SELECT 1 FROM [dbo].[Users] WHERE [UserEmail] = 'admin@barbershop.com')
           BEGIN
             INSERT INTO [dbo].[Users] ([UserEmail],[UserPasswordHash],[UserRole],[UserIsActive],[UserCreatedAt],[UserFailedLoginAttempts])
-            VALUES ('admin@barbershop.com', '$2a$$11$$92IXUNpkjO0rOQ5byMi.Ye4oKoEa3Ro9llC/.og/at2uheWG/igi.', 3, 1, GETUTCDATE(), 0);
+            VALUES ('admin@barbershop.com', '\$$2b\$$11\$$cD04dd4G8a7aCXrOcytdb.DxlMxiFpPI6RX/LxK15/G.hdfMlbYNi', 3, 1, GETUTCDATE(), 0);
           END
         "
     restart: "no"

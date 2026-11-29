@@ -163,4 +163,28 @@ public class SchemaScriptTests
         // And the schema really is inside one of them, not after a quote.
         queries.Should().Contain(q => q.Groups["sql"].Value.Contains(BookingKeyCreate));
     }
+
+    [Fact]
+    public void StandaloneSeed_TheAdminSignsInWithTheDocumentedPassword()
+    {
+        // The SQL reaches sqlcmd through two rounds of expansion: compose
+        // turns $$ into $, then bash, reading the -Q argument in double
+        // quotes, expands a $ followed by a digit as a positional parameter,
+        // which is empty. The hash used to be written $2a$$11$$92IX..., so
+        // the row was stored as "a12IX...", not a BCrypt hash at all, and
+        // signing in as the admin threw inside BCrypt and answered 500.
+        var init = InitService("docker-compose.standalone.yml");
+        var sql = Regex.Matches(init, "-Q \"(?<sql>[^\"]*)\"")
+            .Select(m => m.Groups["sql"].Value)
+            .Single(s => s.Contains("'admin@barbershop.com'"));
+
+        var afterCompose = sql.Replace("$$", "$");
+        afterCompose.Should().NotMatchRegex(@"(?<!\\)\$",
+            "bash would expand every $ that is not escaped with a backslash");
+        var afterBash = afterCompose.Replace("\\$", "$");
+
+        var hash = Regex.Match(afterBash, @"VALUES \('admin@barbershop\.com', '(?<hash>[^']*)'").Groups["hash"].Value;
+        BCrypt.Net.BCrypt.Verify("Admin@123", hash).Should().BeTrue(
+            "README and RECRUITER_SETUP give Admin@123 as the admin password");
+    }
 }
