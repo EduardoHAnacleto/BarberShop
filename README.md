@@ -1,10 +1,16 @@
 # BarberShop API
 
-![CI](https://github.com/YOUR_USERNAME/barbershop/actions/workflows/ci.yml/badge.svg)
+![CI](https://github.com/EduardoHAnacleto/BarberShop/actions/workflows/ci.yml/badge.svg)
 ![.NET](https://img.shields.io/badge/.NET-10.0-purple)
 ![Docker](https://img.shields.io/badge/Docker-ready-blue)
 
 A production-ready barbershop appointment management REST API built with **ASP.NET Core 10**, following Clean Architecture principles.
+
+This repository contains only the backend API. The complete Full-Stack application, including the Vue.js frontend and Docker environment, is available here:
+
+👉 https://github.com/EduardoHAnacleto/BarberShop-Front
+
+> For the best evaluation experience, I recommend running the complete Full-Stack solution available in the BarberShop-Front repository, which includes the frontend, backend, database and Docker configuration ready for local deployment.
 
 ---
 
@@ -14,8 +20,8 @@ A production-ready barbershop appointment management REST API built with **ASP.N
 
 ```bash
 # 1. Clone
-git clone https://github.com/YOUR_USERNAME/barbershop.git
-cd barbershop
+git clone https://github.com/EduardoHAnacleto/BarberShop.git
+cd BarberShop
 
 # 2. Copy environment file
 cp .env.example .env          # Linux / macOS
@@ -59,7 +65,7 @@ BarberShop/
 ├── BarberShop.Application/     # Use cases, interfaces, DTOs, services
 ├── BarberShop.Infrastructure/  # EF Core, Redis, repositories, UoW
 ├── BarberShop.API/             # Controllers, hubs, middleware, Program.cs
-└── BarberShop.Tests/           # xUnit unit tests (~60 tests)
+└── BarberShop.Tests/           # xUnit tests (700+)
 ```
 
 **Patterns & practices:**
@@ -153,6 +159,30 @@ docker compose down -v     # stop containers + delete database data
 
 ---
 
+## 🤖 AI-Assisted Development
+
+This project was developed with assistance from AI-powered development tools to improve productivity and development efficiency.
+
+AI was used to assist with:
+
+- Code generation
+- Refactoring suggestions
+- Bug investigation
+- API implementation
+- Code explanations
+- Development acceleration
+
+All architectural decisions, implementation validation and code reviews remained under developer supervision.
+
+---
+
+## 🔭 Future Improvements
+
+- JWT Refresh Tokens
+- Performance Optimisation
+
+---
+
 ## 📜 License
 
 **All rights reserved — source-available for evaluation.**
@@ -164,3 +194,31 @@ separate written agreement: the application is offered as a **rented, managed pe
 instance** (dedicated stack, domain, database and support).
 
 Licensing / rental inquiries: **eduardohanacleto@gmail.com**
+
+---
+
+## 👤 About
+
+Developed by **Eduardo Hipolito Anacleto**
+
+Full-Stack Software Developer
+
+🇳🇿 Auckland, New Zealand
+
+Master of Information Technology
+
+Bachelor of Information Systems
+
+Currently seeking Software Development opportunities throughout New Zealand.
+
+### Contact
+
+📧 eduardohanacleto@gmail.com
+
+💼 LinkedIn
+
+https://linkedin.com/in/eduardohipolitoanacleto
+
+🐙 GitHub
+
+https://github.com/EduardoHAnacleto
